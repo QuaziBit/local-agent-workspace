@@ -40,11 +40,16 @@ jobs:
         run: |
           git config --global user.email "ci@example.com"
           git config --global user.name "CI"
+      # Each suite runs even when an earlier one failed, so one push
+      # shows every failure instead of only the first.
       - name: check-addresses.bats
         run: bats scripts/check-addresses.bats
       - name: mask-addresses.bats
+        if: ${{ !cancelled() }}
         run: bats scripts/mask-addresses.bats
       - name: init.bats
+        if: ${{ !cancelled() }}
         run: bats scripts/init.bats
       - name: setup.bats
+        if: ${{ !cancelled() }}
         run: bats scripts/setup.bats

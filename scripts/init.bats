@@ -558,6 +558,27 @@ STUB
   echo '{"model": "haiku"}' > "$INIT_SECRETS_DIR/claude-home/settings.json"
   printf 'custom_providers:\n  - x\ndashboard:\n  basic_auth: y\n' > "$INIT_SECRETS_DIR/hermes-home/config.yaml"
 }
+# Make bats look "not installed" whatever the machine has. Dropping the
+# stub is not enough: a real bats in /usr/bin (any machine that runs
+# this suite has one somewhere) would be found instead. So PATH becomes
+# the stub folder plus a folder of links to every system command
+# except bats.
+no_bats_path() {
+  rm -f "$TEST_HOME/bin/bats"
+  mkdir -p "$TEST_HOME/sysbin"
+  local d f
+  for d in /bin /usr/bin; do
+    for f in "$d"/*; do
+      [ -e "$TEST_HOME/sysbin/${f##*/}" ] || ln -s "$f" "$TEST_HOME/sysbin/${f##*/}" 2>/dev/null || true
+    done
+  done
+  rm -f "$TEST_HOME/sysbin/bats"
+  NO_BATS_PATH="$TEST_HOME/bin:$TEST_HOME/sysbin"
+  # the fixture must really hide it, or the tests below prove nothing
+  if PATH="$NO_BATS_PATH" command -v bats >/dev/null 2>&1; then
+    echo "no_bats_path: bats is still visible"; return 1
+  fi
+}
 is_json() { python3 -c 'import json,sys; json.load(sys.stdin)'; }
 jget() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
 
@@ -735,8 +756,9 @@ refute_in_log() { if grep -q -- "$1" "$STUB_LOG"; then echo "unexpected in stub 
 
 @test "yes: a step that needs a sudo password stops before changing anything" {
   green_machine
-  rm "$TEST_HOME/bin/bats"
-  PATH="$TEST_HOME/bin:/usr/bin:/bin" STUB_SUDO_FAIL=1 run bash "$STAGED" --yes < /dev/null
+  no_bats_path
+  PATH="$NO_BATS_PATH" STUB_SUDO_FAIL=1 run bash "$STAGED" --yes < /dev/null
+  [[ "$output" == *"MISS  bats not installed"* ]]
   [ "$status" -eq 3 ]
   [[ "$output" == *"sudo -v"* ]]
   refute_in_log 'apt-get'
@@ -744,10 +766,10 @@ refute_in_log() { if grep -q -- "$1" "$STUB_LOG"; then echo "unexpected in stub 
 
 @test "yes: a fix that does not fix is an error (exit 1), not a loop" {
   green_machine
-  rm "$TEST_HOME/bin/bats"
+  no_bats_path
   printf '#!/usr/bin/env bash\necho "apt-get $*" >> "$STUB_LOG"\nexit 0\n' > "$TEST_HOME/bin/apt-get"
   chmod +x "$TEST_HOME/bin/apt-get"
-  PATH="$TEST_HOME/bin:/usr/bin:/bin" run bash "$STAGED" --yes < /dev/null
+  PATH="$NO_BATS_PATH" run bash "$STAGED" --yes < /dev/null
   [ "$status" -eq 1 ]
   [[ "$output" == *"was applied but its check still fails"* ]]
   [ "$(grep -c '^apt-get install -y bats' "$STUB_LOG")" -eq 1 ]    # tried once, not over and over
@@ -768,8 +790,8 @@ refute_in_log() { if grep -q -- "$1" "$STUB_LOG"; then echo "unexpected in stub 
 @test "yes: a missing item with no fix stops the run even when a later item is fixable" {
   green_machine
   rmdir "$INIT_SYSTEMD_DIR"                                # no fix off-WSL
-  rm "$TEST_HOME/bin/bats"                                 # fixable, but comes later
-  PATH="$TEST_HOME/bin:/usr/bin:/bin" run bash "$STAGED" --yes < /dev/null
+  no_bats_path                                             # fixable, but comes later
+  PATH="$NO_BATS_PATH" run bash "$STAGED" --yes < /dev/null
   [ "$status" -eq 3 ]
   [[ "$output" == *"NEEDS YOU: systemd not running"* ]]
   refute_in_log 'apt-get'
