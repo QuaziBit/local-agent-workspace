@@ -1,4 +1,4 @@
-# Quick test — v18.4 on a real install
+# Quick test — v18.5 on a real install
 
 **About 15 minutes. Run every command in the WSL shell, as your normal
 user. Each step says what you should see; if you see something else,
@@ -6,7 +6,7 @@ stop there and note the output.**
 
 Placeholders used below:
 
-- `<repo>` is the unzipped `v18.4_ai_env_proj` folder.
+- `<repo>` is the unzipped `v18.5_ai_env_proj` folder.
 - `~/workspace` is the workspace root. If yours lives somewhere else,
   use that path instead.
 
@@ -134,6 +134,25 @@ open the link it prints, sign in, paste the code back. It re-checks
 on its own. If a running Hermes container still shows `FAIL`
 afterwards: `run.sh down`, start it again, `run.sh auth` once more.
 
+## 5b. The new report and status commands
+
+```bash
+cp <repo>/scripts/init.sh <repo>/scripts/init.bats ~/workspace/init/
+bash ~/workspace/init/init.sh --check --json | python3 -m json.tool | head -12
+bash ~/workspace/init/init.sh --yes; echo "exit code: $?"
+infrastructure/scripts/run.sh status
+```
+
+**Expect:** the JSON starts with `"schema": 1` and has
+`"all_ok": true`; `--yes` prints "All green" and `exit code: 0`
+(nothing to do on a working install, so it changes nothing);
+`status` lists your running containers, the models, and health with
+0 failed.
+
+**If `--yes` ends with `NEEDS YOU` and exit code 3:** it found
+something a person has to do and printed the command. That is the
+mode working as designed; do the step and run it again.
+
 ## 6. Full test suite (a few minutes)
 
 ```bash
@@ -141,7 +160,7 @@ infrastructure/scripts/run.sh check_all
 ```
 
 **Expect:** health with zero failures, drift with `0 drifted or
-missing`, then the bats run with all 234 tests passing.
+missing`, then the bats run with all 243 tests passing.
 
 `check_all` stops at the first failing part. If you kept a
 hand-edited file in step 3, drift reports it and the tests do not

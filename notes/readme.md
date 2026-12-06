@@ -26,6 +26,15 @@ machines...) rather than by tool.
 → `setup.md` — `init.sh` (fresh-machine bootstrap) and first login
 for Claude Code + Codex, the fast path for both.
 
+**"I'm writing a script or a UI on top of this."**
+→ `interfaces.md` — the JSON that `init.sh --check --json`,
+`init.sh --yes --json-progress` and `run.sh status --json` produce,
+the exit codes, and the rule that fields are only ever added.
+
+**"I've just installed a new version and want to check it."**
+→ `quick-test.md` — step by step, with the expected output and an
+undo.
+
 **"I want to bring a real project in and work on it."**
 → `projects.md` — the `dev`/`docs`/`review`/`sandbox` tiers (you
 drive the CLIs directly) vs. `--project=<name>` (Hermes chat drives

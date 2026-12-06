@@ -64,15 +64,17 @@ teardown() { rm -rf "$T"; }
   [ "$status" -eq 0 ]
 }
 
-@test "in a git repository only tracked files are scanned" {
+@test "in a git repository, tracked and new files are scanned, ignored ones are not" {
   ( cd "$R" && git init -q && git config user.email t@example.com && git config user.name T
     echo "clean" > tracked.md && git add tracked.md && git commit -q -m init
-    echo "${LAN}" > untracked-scratch.txt )
+    echo "scratch.txt" > .gitignore
+    echo "$LAN" > scratch.txt )
   run bash "$CHECK" "$R"
-  [ "$status" -eq 0 ]
-  ( cd "$R" && git add untracked-scratch.txt )
+  [ "$status" -eq 0 ]                                   # ignored file: not scanned
+  echo "$LAN" > "$R/new-note.md"                        # new, not yet added
   run bash "$CHECK" "$R"
   [ "$status" -eq 1 ]
+  [[ "$output" == *"new-note.md:1: ${LAN}"* ]]
 }
 
 @test "the LICENSE file and binary files are skipped" {

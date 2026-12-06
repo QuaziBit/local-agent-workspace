@@ -18,6 +18,10 @@ checkout of this repo's `scripts/`), then run it from there.
 bash init.sh              # interactive: scan, then offer the next fix
 bash init.sh --dir ~/dev/agents   # pick the workspace folder, no question
 bash init.sh --check      # report only — changes nothing, always exit 0
+bash init.sh --check --json   # the same report as JSON (interfaces.md)
+bash init.sh --yes        # unattended: applies every fix without asking;
+                          #   stops (exit 3) at a step only you can do,
+                          #   says what, and resumes when run again
 bats init.bats            # the script's own test suite
 ```
 

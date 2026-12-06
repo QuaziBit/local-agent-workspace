@@ -13,11 +13,28 @@ the vault it has not been given. Set up and managed from a browser
 page, with the CLI underneath. Full statement: `features.md`, North
 star. Build plan: `roadmap.md`.
 
-## This version (v18.4)
+## This version (v18.5)
 
-Roadmap Phase 1 except 1.2: the upgrade command (1.1), Ollama on
-loopback (1.3), the disk-space warning (1.4), CI (1.5), plus the
-licence, config-example and `.gitignore` cleanup.
+All of roadmap Phase 1 (1.0 stays parked): the upgrade command (1.1),
+the machine-readable and unattended modes (1.2), Ollama on loopback
+(1.3), the disk-space warning (1.4), CI (1.5), plus the licence,
+config-example and `.gitignore` cleanup, and the sign-in, one-Hermes,
+Codex-companion and plain-language-delegation fixes that came out of
+real use.
+
+- **`init.sh --check --json`:** the setup report as one JSON object.
+- **`init.sh --yes`:** unattended setup. Applies every offered fix
+  without asking or reading stdin; exits `3` at a step only a person
+  can do (sign-in, `hermes setup`, dashboard password, `wsl
+  --terminate`, sudo password) with the exact instruction, and
+  resumes when run again. `--json-progress` adds one JSON line per
+  step.
+- **`run.sh status [--json]`:** containers, Ollama and its models,
+  health and drift in one summary.
+- **`notes/interfaces.md`:** the schemas and the rule (fields are
+  added, never renamed). Each check in `init.sh` now has a stable id.
+- **`init.sh` text mode:** no longer prints "All green" while a check
+  it has no fix for is still missing.
 
 - **`setup.sh --upgrade` / `run.sh upgrade`:** brings an existing
   install's generated files up to the embedded ones. Untouched files
@@ -56,11 +73,19 @@ licence, config-example and `.gitignore` cleanup.
   runs the right command. A scaffold: yours to edit, never replaced.
 - **`scripts/check-addresses.sh`:** fails when a machine-specific IP
   address is in the repo (`address-allowlist.txt` for the few strings
-  that are the same everywhere).
+  that are the same everywhere). Scans tracked files and new files
+  not yet added.
+- **`scripts/mask-addresses.sh`:** for the copy that gets pushed.
+  Replaces every address the check reports with a placeholder, and
+  any real `password_hash:` value in a YAML file. Shows the plan by
+  default; `--apply` writes, only in a git repository that has a
+  remote (so not in the private working copy), then runs the check.
+- **`.gitattributes`:** `* text=auto eol=lf`, so scripts keep Unix
+  line endings on Windows too.
 - **`.github/workflows/ci.yml`:** shellcheck (errors only), the
   address check, and the three bats suites on every push.
-- **Tests:** `setup.bats` 234, `init.bats` 52, `check-addresses.bats`
-  10. In a sandbox without a Docker daemon and running as root, 16 of
+- **Tests:** `setup.bats` 243, `init.bats` 77, `check-addresses.bats`
+  10, `mask-addresses.bats` 13. In a sandbox without a Docker daemon and running as root, 16 of
   the setup tests fail for that reason only (tests 1, 40, 41, 68–71,
   77, 87, 101, 107, 119, 125, 126, 134, 138); on a real machine all
   are expected to pass.
@@ -89,18 +114,25 @@ Step-by-step version with expected output and an undo:
    `run.sh health`: the "Ollama network binding" section should show
    the live binding as `127.0.0.1`. Then confirm Hermes chat still
    reaches the model and the Windows Hermes app still connects.
-3. **`run.sh check_all`** for the real bats result (234 expected).
+3. **`run.sh check_all`** for the real bats result (243 expected).
    Then `run.sh auth`: both tools should read OK, and so should any
    running Hermes container.
 4. **`run.sh update claude`** once, to see the disk line with real
    numbers (it does a full rebuild, so pick a moment for it).
-5. **Codex after a rebuild.** The upgrade replaces two Dockerfiles;
+5. **The new modes on the real machine.**
+   `bash <workspace>/init/init.sh --check --json | python3 -m json.tool`
+   should print a report with `"all_ok": true` on a working install;
+   `init.sh --yes` should end with "All green" and exit code 0;
+   `run.sh status` should list the running containers and models.
+   None of the fixes `--yes` applies (apt, DNS, Docker install) has
+   been run unattended on real hardware.
+6. **Codex after a rebuild.** The upgrade replaces two Dockerfiles;
    rebuild (`run.sh update claude` rebuilds every agent image), start
    `dashboard_all`, and ask Hermes in plain words to use Codex to
    write a file. The rebuild is also the first real test that the
    companion's download address is right for the pinned version: if
    it is not, the build stops at that step with a 404.
-6. **CI.** Push and look at the first run. Two things could be red
+7. **CI.** Push and look at the first run. Two things could be red
    for reasons unrelated to this change: shellcheck may report errors
    in scripts that were never linted, and some setup tests may behave
    differently on a GitHub runner than on the laptop.
@@ -149,10 +181,11 @@ Obsidian opening a vault that lives on an NTFS drive.
 
 ## Suggested next steps, in order
 
-1. The six checks under "Not yet run where it counts".
-2. JSON and `--yes` modes (1.2), the last step of Phase 1.
-3. Take the roadmap section 12 decisions; Phase 2 (vault first) and
+1. The seven checks under "Not yet run where it counts".
+2. Take the roadmap section 12 decisions; Phase 2 (vault first) and
    Phase 3 (access model) depend on them.
+3. A guided first run (one command from nothing to a working chat),
+   built on `init.sh --yes`, `run.sh login` and `run.sh auth`.
 
 ## Working rules
 
@@ -163,7 +196,10 @@ Obsidian opening a vault that lives on an NTFS drive.
 - A release that changes an embedded file runs
   `known-pristine.sh --write <previous setup.sh>` first, so installs
   made by the previous release can still be upgraded.
-- `check-addresses.sh` passes before a push to the public repo.
+- Publishing: copy the files into the public repo's folder, run
+  `scripts/mask-addresses.sh` there to see the plan, then
+  `scripts/mask-addresses.sh --apply`, review `git diff`, commit.
+  `check-addresses.sh` must pass before a push.
 - Local project name: `ai-env`. Public repo:
   `QuaziBit/local-agent-workspace`. Versioned zips:
   `vNN_ai_env_proj.zip`.

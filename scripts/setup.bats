@@ -2572,3 +2572,121 @@ STUB
   [[ "$output" == *"Dockerfiles changed"* ]]
   grep -q 'codex-code-mode-host' "$f"
 }
+
+# ── run.sh status [--json] (notes/interfaces.md) ─────────────────
+# One summary of the stack for a person or, with --json, for a UI.
+# Read-only. The JSON shape is an interface: fields are added, never
+# renamed.
+
+status_ws() {  # a workspace plus a docker stub describing a running stack
+  update_ws
+  cat > "$HOME/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_LOG"
+case "$1" in
+  info) exit "${STUB_INFO_RC:-0}" ;;
+  ps)   printf '%s' "${STUB_PS-compose-ollama-1|ollama/ollama:latest|Up 2 hours
+compose-hermes_dashboard_with_all-1|compose-hermes_dashboard_with_all|Up 5 minutes
+compose-hermes_codex-run-210e620fd3bf|compose-hermes_codex|Up 1 second
+some-other-container|postgres:16|Up 3 days
+}" ;;
+  exec) case "$*" in *"ollama list"*) printf 'NAME ID SIZE MODIFIED\ngemma4:e4b abc 9GB today\nhuihui_ai/gemma-4-abliterated:E4b-qat def 6GB today\n' ;; esac ;;
+esac
+exit 0
+STUB
+  chmod +x "$HOME/bin/docker"
+}
+sjson() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
+
+@test "run.sh status --json prints exactly one JSON object with the documented top-level fields" {
+  status_ws
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <<<"$output")" -eq 1 ]
+  [ "$(sjson 'sorted(d)' <<<"$output")" = "['containers', 'docker', 'drift', 'health', 'ollama', 'schema', 'workspace_root']" ]
+  [ "$(sjson 'd["schema"]' <<<"$output")" = "1" ]
+  [ "$(sjson 'd["workspace_root"]' <<<"$output")" = "$HOME/workspace" ]
+  [ "$(sjson 'd["docker"]["reachable"]' <<<"$output")" = "True" ]
+}
+
+@test "status --json lists this stack's containers with their profile, and no one else's" {
+  status_ws
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson '[c["profile"] for c in d["containers"]]' <<<"$output")" = "['ollama', 'hermes_dashboard_with_all', 'hermes_codex']" ]
+  [ "$(sjson 'sorted(d["containers"][0])' <<<"$output")" = "['image', 'name', 'profile', 'status']" ]
+  [[ "$output" != *"some-other-container"* ]]
+}
+
+@test "status --json reports Ollama's models and the address it is published on" {
+  status_ws
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["ollama"]["running"]' <<<"$output")" = "True" ]
+  [ "$(sjson 'd["ollama"]["bind"]' <<<"$output")" = "127.0.0.1" ]
+  [ "$(sjson 'd["ollama"]["models"]' <<<"$output")" = "['gemma4:e4b', 'huihui_ai/gemma-4-abliterated:E4b-qat']" ]
+  OLLAMA_BIND=0.0.0.0 run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["ollama"]["bind"]' <<<"$output")" = "0.0.0.0" ]
+}
+
+@test "status --json stays valid JSON with nothing running and Docker unreachable" {
+  status_ws
+  STUB_PS="" STUB_INFO_RC=1 run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$status" -eq 0 ]
+  [ "$(sjson 'd["docker"]["reachable"]' <<<"$output")" = "False" ]
+  [ "$(sjson 'd["containers"]' <<<"$output")" = "[]" ]
+  [ "$(sjson '(d["ollama"]["running"], d["ollama"]["models"])' <<<"$output")" = "(False, [])" ]
+}
+
+@test "status --json carries the health result, with the failing checks by name" {
+  status_ws
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["health"]["ok"] > 50' <<<"$output")" = "True" ]
+  local base; base="$(sjson 'd["health"]["failed"]' <<<"$output")"
+  rm "$HOME/workspace/infrastructure/compose/docs.yaml"
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["health"]["failed"] > '"$base" <<<"$output")" = "True" ]
+  [ "$(sjson 'any("docs.yaml" in f for f in d["health"]["failures"])' <<<"$output")" = "True" ]
+}
+
+@test "status --json reports drift only when bootstrap/setup.sh is there to compare against" {
+  status_ws
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["drift"]["available"]' <<<"$output")" = "False" ]
+  mkdir -p "$HOME/workspace/infrastructure/bootstrap"
+  cp "$SETUP_SCRIPT" "$HOME/workspace/infrastructure/bootstrap/setup.sh"
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson '(d["drift"]["available"], d["drift"]["checked"], d["drift"]["drifted"])' <<<"$output")" = "(True, 34, 0)" ]
+  echo "# edited" >> "$HOME/workspace/infrastructure/compose/dev.yaml"
+  run bash -c 'bash "$1" status --json 2>/dev/null' _ "$UPD_RUN"
+  [ "$(sjson 'd["drift"]["drifted"]' <<<"$output")" = "1" ]
+}
+
+@test "status changes nothing and starts nothing" {
+  status_ws
+  local before; before="$(cd "$HOME" && find workspace .secrets -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+  : > "$STUB_LOG"
+  bash "$UPD_RUN" status --json >/dev/null 2>&1
+  bash "$UPD_RUN" status >/dev/null 2>&1
+  [ "$(cd "$HOME" && find workspace .secrets -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum)" = "$before" ]
+  refute_grep -qE ' (up|run|start|stop|rm|pull|build) ' "$STUB_LOG"
+}
+
+@test "plain status is a readable summary, and an unknown argument is refused" {
+  status_ws
+  run bash "$UPD_RUN" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"== Status =="* ]]
+  [[ "$output" == *"Ollama:     running, published on 127.0.0.1:11434"* ]]
+  [[ "$output" == *"model: gemma4:e4b"* ]]
+  [[ "$output" == *"compose-hermes_dashboard_with_all-1"* ]]
+  [[ "$output" == *"Health:     "*" ok, "*" failed"* ]]
+  run bash "$UPD_RUN" status --yaml
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Usage: run.sh status [--json]"* ]]
+}
+
+@test "status is in run.sh --help, and --help is still complete" {
+  run_setup
+  run bash "$HOME/workspace/infrastructure/scripts/run.sh" --help
+  [[ "$output" == *"status [--json]"* ]]
+  [[ "$output" == *"run.sh --project=hydrogen-sky dashboard_all"* ]]
+}

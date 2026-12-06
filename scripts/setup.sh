@@ -252,6 +252,7 @@ a991a685ff01aa0739ae8e150d51374eb9d328de168a6daef4d5600b4b817677  infrastructure
 557c629d73b8938999db9947b280fc2d8e01a0c4a0970f645bc4c8aa947ccc0a  infrastructure/scripts/run.sh
 56260b5dd83b3c78641563b1b90a5b1ed2b0730fdebe5d8f8893643ee97c2f22  infrastructure/scripts/run.sh
 5dc184155782a46ea708900c6c54d821cda87fb360a3602da1d97f761d1836c6  infrastructure/scripts/run.sh
+9a4ba2834fa36e71ace99f17906961e8aaa1514b15945241aef55a68476516bc  infrastructure/scripts/run.sh
 KNOWN_PRISTINE_EOF
 }
 
@@ -1639,6 +1640,10 @@ create_file_if_missing "$INFRA/scripts/run.sh" << 'RUN_SH_EOF'
 #                               networks stay category-level; no
 #                               volumes exist in this project so none
 #                               are at risk either way
+#   status [--json]             one summary: containers, Ollama and its
+#                               models, health and drift results.
+#                               --json prints it as one JSON object
+#                               (notes/interfaces.md) and nothing else
 #   login <claude|codex>        sign in to Claude Code or Codex: shows a
 #                               link, you sign in in the browser, done.
 #                               One login covers every container (they
@@ -1711,7 +1716,7 @@ for a in "$@"; do
   case "$a" in
     -r|--remote-ollama) WITH_OLLAMA=0 ;;
     --project=*) export HERMES_PROJECT="${a#--project=}" ;;
-    -h|--help) sed -n '2,102p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,106p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) ARGS+=("$a") ;;
   esac
 done
@@ -1934,6 +1939,104 @@ _rebuild_images() {
   echo "  rebuilding: ${existing[*]}"
   # shellcheck disable=SC2086
   docker build $flags "${targs[@]}" "$ctx" || { echo "  FAILED: build of $(basename "$ctx")"; return 1; }
+}
+
+# ── Status (run.sh status [--json]) ──────────────────────────────────
+# One summary for a person, or one JSON object for a UI. Fields are
+# only ever added, never renamed (notes/interfaces.md). It reads and
+# reports; it starts, stops and changes nothing.
+json_str() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+  s="$(printf '%s' "$s" | LC_ALL=C tr -d '\000-\037')"
+  printf '"%s"' "$s"
+}
+json_list() {  # newline-separated text -> JSON array of strings
+  local line first=1
+  printf '['
+  if [ -n "$1" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      [ "$first" = "1" ] || printf ','
+      first=0
+      json_str "$line"
+    done <<< "$1"
+  fi
+  printf ']'
+}
+do_status() {
+  local as_json=0
+  case "${1:-}" in
+    "") ;;
+    --json) as_json=1 ;;
+    *) echo "Usage: run.sh status [--json]"; return 1 ;;
+  esac
+  local root reachable=false rows ollama_running=false models="" bind
+  root="$(dirname "$INFRA")"
+  if timeout 10 docker info >/dev/null 2>&1; then reachable=true; fi
+  rows="$(docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null | grep '^compose-' || true)"
+  if grep -q '^compose-ollama-1|' <<< "$rows"; then
+    ollama_running=true
+    models="$(docker exec compose-ollama-1 ollama list 2>/dev/null | awk 'NR > 1 && $1 != "" { print $1 }' || true)"
+  fi
+  bind="$(ollama_bind)"
+
+  local h_out h_ok h_failed h_failures
+  h_out="$(bash "$INFRA/scripts/health_check.sh" 2>&1 || true)"
+  h_ok="$(grep -c '^  OK  ' <<< "$h_out" || true)"
+  h_failures="$(grep '^  FAIL  ' <<< "$h_out" | sed 's/^  FAIL  //' || true)"
+  h_failed="$(grep -c '^  FAIL  ' <<< "$h_out" || true)"
+
+  local d_available=false d_checked=0 d_drifted=0 d_line
+  if [ -f "$INFRA/bootstrap/setup.sh" ]; then
+    d_line="$(bash "$INFRA/bootstrap/setup.sh" --verify 2>&1 | grep '^== Verify: ' | tail -n 1 || true)"
+    if [[ "$d_line" =~ ^==\ Verify:\ ([0-9]+)\ embedded\ files\ checked,\ ([0-9]+)\ drifted ]]; then
+      d_available=true; d_checked="${BASH_REMATCH[1]}"; d_drifted="${BASH_REMATCH[2]}"
+    fi
+  fi
+
+  if [ "$as_json" = "1" ]; then
+    local first=1 name image st profile
+    printf '{"schema":1,"workspace_root":%s,"docker":{"reachable":%s},"containers":[' "$(json_str "$root")" "$reachable"
+    while IFS='|' read -r name image st; do
+      [ -n "$name" ] || continue
+      profile="${name#compose-}"; profile="${profile%-run-*}"; profile="${profile%-[0-9]*}"
+      [ "$first" = "1" ] || printf ','
+      first=0
+      printf '{"name":%s,"profile":%s,"image":%s,"status":%s}' \
+        "$(json_str "$name")" "$(json_str "$profile")" "$(json_str "$image")" "$(json_str "$st")"
+    done <<< "$rows"
+    printf '],"ollama":{"running":%s,"bind":%s,"models":%s}' "$ollama_running" "$(json_str "$bind")" "$(json_list "$models")"
+    printf ',"health":{"ok":%s,"failed":%s,"failures":%s}' "${h_ok:-0}" "${h_failed:-0}" "$(json_list "$h_failures")"
+    printf ',"drift":{"available":%s,"checked":%s,"drifted":%s}}\n' "$d_available" "$d_checked" "$d_drifted"
+    return 0
+  fi
+
+  echo "== Status =="
+  echo "Workspace:  $root"
+  if [ "$reachable" = "true" ]; then echo "Docker:     reachable"; else echo "Docker:     NOT reachable"; fi
+  echo "Containers:"
+  if [ -n "$rows" ]; then
+    while IFS='|' read -r name image st; do
+      [ -n "$name" ] && printf '  %-44s %s\n' "$name" "$st"
+    done <<< "$rows"
+  else
+    echo "  (none running)"
+  fi
+  if [ "$ollama_running" = "true" ]; then
+    echo "Ollama:     running, published on $bind:11434"
+    if [ -n "$models" ]; then echo "$models" | sed 's/^/  model: /'; else echo "  (no models pulled)"; fi
+  else
+    echo "Ollama:     not running"
+  fi
+  echo "Health:     ${h_ok:-0} ok, ${h_failed:-0} failed"
+  [ -z "$h_failures" ] || echo "$h_failures" | sed 's/^/  FAIL: /'
+  if [ "$d_available" = "true" ]; then
+    echo "Drift:      $d_checked generated files checked, $d_drifted differ from setup.sh"
+  else
+    echo "Drift:      not checked (no setup.sh in $INFRA/bootstrap/)"
+  fi
 }
 
 # ── Sign-in (run.sh login / run.sh auth) ─────────────────────────────
@@ -2496,6 +2599,9 @@ run_target() {
       ;;
     ps)
       docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+      ;;
+    status)
+      do_status "$PROJECT_ARG"
       ;;
     health)
       bash "$INFRA/scripts/health_check.sh"

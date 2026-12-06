@@ -26,9 +26,9 @@ not from memory):
 | Isolation (today's form) | Every agent container mounts each vault folder separately: read-only, except `agent_inbox`. `personal/` is never mounted (ADR 0010). `sandbox` mounts no vault at all. `docs` and `review` have no network | 11 compose files embedded in `setup.sh` |
 | History | The vault and `agent_inbox` are each a git repository | `setup.sh`, checked by `health_check` |
 | Tools | Claude Code, Codex, Hermes (+ Ollama), in chat and dashboard profiles, with `--project=` mounts | compose files, `run.sh` |
-| Operations | `run.sh` menu and targets: `health`, `drift`, `update`, `upgrade`, `login`, `auth`, `models`, `pull`, `docker_clean`, `check_all`, Docker backend migration | embedded `run.sh` |
+| Operations | `run.sh` menu and targets: `health`, `drift`, `status`, `update`, `upgrade`, `login`, `auth`, `models`, `pull`, `docker_clean`, `check_all`, Docker backend migration | embedded `run.sh` |
 | One choke point | Every container start goes through `compose()` in `run.sh` | embedded `run.sh` |
-| Tests | `init.bats` (52), `setup.bats` (234), `check-addresses.bats` (10); Docker and `curl` stubbed on PATH for behaviour tests | `scripts/*.bats` |
+| Tests | `init.bats` (77), `setup.bats` (243), `check-addresses.bats` (10); Docker and `curl` stubbed on PATH for behaviour tests | `scripts/*.bats` |
 
 What this means for the plan: the access model is not new machinery.
 It is today's hand-written mount lists made configurable. Spaces exist,
@@ -189,7 +189,7 @@ As built:
   checked by hashing the whole tree before and after; each guard was
   mutation-checked. Not yet run against a real install.
 
-### 1.2 Machine-readable interfaces — M
+### 1.2 Machine-readable interfaces — M (built)
 
 Everything the UI and the Windows bootstrap need, as stable JSON:
 - `init.sh --check --json`: one object per check
@@ -216,6 +216,26 @@ Touches: `init.sh`, embedded `run.sh`, both bats files, new
 Tests: output parses as JSON (`python3 -m json.tool`) in every state
 (fresh machine, healthy install, missing drive); exit codes; `--yes`
 never reads stdin (run with `</dev/null`).
+
+As built (`notes/interfaces.md` is the reference):
+- Each check carries a stable id; the JSON has `fix`, `action` and
+  `notes` per check, `all_ok`, and `next`. `error` exists as a state
+  name but nothing emits it yet.
+- No `data_dir` field and no data-drive part in `status`: both belong
+  to the parked external-drive work and can be added later without
+  breaking the schema.
+- `--yes` exits `0` done, `1` error, `3` needs a person. A fix that
+  is applied and whose check still fails is an error, not a loop. A
+  missing check with no fix stops the run even when a later one is
+  fixable. The git identity runs unattended only with `INIT_GIT_NAME`
+  and `INIT_GIT_EMAIL`; a sudo password is a step for a person.
+- `run.sh status --json` has no update-availability field: finding
+  out pulls from the network.
+- Known limit: Docker Desktop's WSL integration makes `--yes` stop
+  every time (`docker.backend` is missing with no scriptable fix).
+- Tests: 25 in `init.bats`, 9 in `setup.bats`, each guard
+  mutation-checked. The fixes themselves (apt, DNS, Docker install)
+  have never run unattended on real hardware.
 
 ### 1.3 Ollama on loopback by default — S (built)
 

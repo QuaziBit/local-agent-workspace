@@ -338,6 +338,6 @@ web:
 #   desktop if this stops working after a desktop reboot.
 #
 # Hotspot workaround (retired, kept for reference only):
-#   base_url: http://<desktop-ip>:11434/v1
+#   base_url: http://<hotspot-ip>:11434/v1
 #   Was the diagnostic path that found the real bugs above — not
 #   needed now that the real firewall/Portmaster issues are fixed.

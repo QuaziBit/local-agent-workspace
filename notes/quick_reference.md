@@ -161,9 +161,11 @@ docker compose --env-file ../workspace.env -f ollama.yaml -f hermes.yaml \
 run.sh auth                # are Claude Code and Codex signed in? (tests for real)
 run.sh login claude        # sign in to Claude Code: open the link, paste the code
 run.sh login codex         # sign in to Codex: open the link, enter the code
+run.sh status              # one summary: containers, models, health, drift
+run.sh status --json       # the same as JSON (see interfaces.md)
 run.sh ps                  # what's running right now
 run.sh drift                # confirm setup.sh's files match what's on disk
-bats setup.bats              # full regression suite (234 tests)
+bats setup.bats              # full regression suite (243 tests)
 run.sh test                  # same suite, via the runner
 run.sh check_all             # health + drift + test, one command
 run.sh bootstrap             # re-run setup.sh (idempotent)

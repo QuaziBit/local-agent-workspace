@@ -18,6 +18,23 @@
 #   bash init.sh --check        report-only: change nothing, always exit 0
 #   bash init.sh --dir <path>   workspace location, skipping the question
 #                               (a bare name goes under ~, e.g. --dir ai-lab)
+#   bash init.sh --check --json the same report as one JSON object on
+#                               stdout and nothing else (notes/interfaces.md)
+#   bash init.sh --yes          unattended: take every default and apply
+#                               every offered fix, one after another,
+#                               without asking and without reading
+#                               stdin. Stops at the first step only a
+#                               person can do (a login, a wsl
+#                               --terminate, a sudo password) and says
+#                               exactly what to do; re-run the same
+#                               command afterwards and it resumes.
+#   bash init.sh --yes --json-progress
+#                               the same run, reporting one JSON line
+#                               per step on stdout (everything else
+#                               goes to stderr)
+#
+# Exit codes: 0 = done (or --check, always); 1 = error; 3 = stopped at
+# a step that needs you (--yes only).
 #
 # Which workspace folder is used, first match wins:
 #   INIT_WORKSPACE_ROOT env > --dir > this script's own location
@@ -45,6 +62,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # exist yet during those early re-runs). Overridable for init.bats.
 STATE_FILE="${INIT_STATE_FILE:-$SCRIPT_DIR/.workspace-root}"
 PROC_VERSION="${INIT_PROC_VERSION:-/proc/version}"
+SYSTEMD_DIR="${INIT_SYSTEMD_DIR:-/run/systemd/system}"
 # WORKSPACE_ROOT, ROOT_SOURCE, RUN_SH are set by resolve_root, below.
 
 is_wsl() {
@@ -58,17 +76,25 @@ is_wsl() {
 }
 
 usage() {
-  echo "Usage: $(basename "$0") [--check] [--dir <path>]"
-  echo "  --check       report only: change nothing, always exit 0"
-  echo "  --dir <path>  where the workspace lives (a bare name goes under ~);"
-  echo "                default ~/workspace, asked interactively when not given"
+  echo "Usage: $(basename "$0") [--check [--json]] [--yes [--json-progress]] [--dir <path>]"
+  echo "  --check          report only: change nothing, always exit 0"
+  echo "  --json           with --check: the report as one JSON object"
+  echo "  --yes            unattended: apply every offered fix without asking;"
+  echo "                   exit 3 at a step that needs you, then re-run to resume"
+  echo "  --json-progress  with --yes: one JSON line per step on stdout"
+  echo "  --dir <path>     where the workspace lives (a bare name goes under ~);"
+  echo "                   default ~/workspace, asked interactively when not given"
 }
 
 MODE="--interactive"
 ROOT_ARG=""
+YES=0; JSON=0; JSON_PROGRESS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--interactive) MODE="$1" ;;
+    --yes) YES=1 ;;
+    --json) JSON=1 ;;
+    --json-progress) JSON_PROGRESS=1 ;;
     --dir)   [ $# -ge 2 ] || { usage; exit 1; }; ROOT_ARG="$2"; shift ;;
     --dir=*) ROOT_ARG="${1#--dir=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -76,6 +102,35 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# Combinations that would mean two different things are refused, so a
+# front end never gets a surprise: --json belongs to --check,
+# --json-progress to --yes, and --check never acts.
+if [ "$JSON" = "1" ] && [ "$MODE" != "--check" ]; then usage; exit 1; fi
+if [ "$JSON_PROGRESS" = "1" ] && [ "$YES" != "1" ]; then usage; exit 1; fi
+if [ "$YES" = "1" ] && [ "$MODE" = "--check" ]; then usage; exit 1; fi
+
+# ── Machine-readable output (notes/interfaces.md) ─────────────────
+json_str() {
+  # $1 -> a JSON string literal. Messages can carry quotes, backslashes
+  # and whatever a config file contained; anything else below 0x20 is
+  # dropped (it has no business in a one-line message).
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+  s="$(printf '%s' "$s" | LC_ALL=C tr -d '\000-\037')"
+  printf '"%s"' "$s"
+}
+# --json-progress: fd 3 is the JSON channel (the caller's stdout);
+# everything a fix prints (apt, setup.sh, ...) goes to stderr instead,
+# so stdout stays one JSON object per line.
+if [ "$JSON_PROGRESS" = "1" ]; then exec 3>&1 1>&2; fi
+progress() {  # $1 step  $2 state  $3 message  [$4 instruction]
+  [ "$JSON_PROGRESS" = "1" ] || return 0
+  local line
+  line="{\"schema\":1,\"step\":$(json_str "$1"),\"state\":$(json_str "$2"),\"message\":$(json_str "$3")"
+  [ -z "${4:-}" ] || line="$line,\"instruction\":$(json_str "$4")"
+  printf '%s}\n' "$line" >&3
+}
 
 # ══ Workspace root — where it lives, how it's chosen, what's refused ═
 
@@ -158,7 +213,7 @@ resolve_root() {
     WORKSPACE_ROOT="$(normalize_root "$(head -n1 "$STATE_FILE")")"; ROOT_SOURCE="saved choice"
   elif [ -x "$DEFAULT_ROOT/infrastructure/scripts/run.sh" ]; then
     WORKSPACE_ROOT="$(normalize_root "")"; ROOT_SOURCE="existing install"
-  elif [ "$MODE" = "--interactive" ] && { [ -t 0 ] || [ -n "${INIT_ASSUME_TTY:-}" ]; }; then
+  elif [ "$MODE" = "--interactive" ] && [ "$YES" = "0" ] && { [ -t 0 ] || [ -n "${INIT_ASSUME_TTY:-}" ]; }; then
     prompt_root
   else
     WORKSPACE_ROOT="$(normalize_root "")"; ROOT_SOURCE="default"
@@ -169,6 +224,7 @@ resolve_root() {
 
   if [ -n "$ROOT_PROBLEM" ] && [ "$MODE" != "--check" ]; then
     echo "init: can't use $WORKSPACE_ROOT as the workspace ($ROOT_SOURCE): $ROOT_PROBLEM" >&2
+    progress "workspace.root" "error" "can't use $WORKSPACE_ROOT as the workspace: $ROOT_PROBLEM"
     exit 1
   fi
   # Remember an explicit choice so the resumable early re-runs (before
@@ -186,40 +242,65 @@ resolve_root
 # First missing, fixable step found by the scan (name of an action fn)
 NEXT_ACTION=""
 NEXT_LABEL=""
-propose() { [ -n "$NEXT_ACTION" ] || { NEXT_ACTION="$1"; NEXT_LABEL="$2"; }; }
 
-ok()   { echo "  OK    $1"; }
-miss() { echo "  MISS  $1"; }
-warn() { echo "  WARN  $1"; }
-note() { echo "        $1"; }
+# Every check is also recorded (id, state, message, the fix offered
+# for it, its "->" notes), so the same scan can be printed as text or
+# as JSON. The ids are a stable interface: never rename one
+# (notes/interfaces.md). QUIET=1 records without printing.
+QUIET=0
+C_ID=(); C_STATE=(); C_MSG=(); C_ACTION=(); C_FIX=(); C_NOTES=()
+_rec() {  # $1 state  $2 tag  $3 id  $4 message
+  C_ID+=("$3"); C_STATE+=("$1"); C_MSG+=("$4"); C_ACTION+=(""); C_FIX+=(""); C_NOTES+=("")
+  [ "$QUIET" = "1" ] || echo "  $2  $4"
+}
+ok()   { _rec ok      "OK  " "$1" "$2"; }
+miss() { _rec missing "MISS" "$1" "$2"; }
+warn() { _rec warn    "WARN" "$1" "$2"; }
+note() {
+  local i=$(( ${#C_ID[@]} - 1 ))
+  if [ "$i" -ge 0 ]; then
+    if [ -n "${C_NOTES[$i]}" ]; then C_NOTES[$i]="${C_NOTES[$i]}"$'\n'"$1"; else C_NOTES[$i]="$1"; fi
+  fi
+  [ "$QUIET" = "1" ] || echo "        $1"
+}
+propose() {
+  # the fix belongs to the check that was just recorded
+  local i=$(( ${#C_ID[@]} - 1 ))
+  if [ "$i" -ge 0 ] && [ -z "${C_ACTION[$i]}" ]; then C_ACTION[$i]="$1"; C_FIX[$i]="$2"; fi
+  [ -n "$NEXT_ACTION" ] || { NEXT_ACTION="$1"; NEXT_LABEL="$2"; }
+}
+hdr() { [ "$QUIET" = "1" ] || echo "$1"; }
 
 # ══ Phase 0 — machine environment (the Run 3 gauntlet) ═══════════
 
 check_systemd() {
-  if [ -d /run/systemd/system ]; then ok "systemd is running"; else
-    miss "systemd not running"
+  if [ -d "$SYSTEMD_DIR" ]; then ok systemd.running "systemd is running"; else
+    miss systemd.running "systemd not running"
     if is_wsl; then
       propose fix_wsl_conf "write the four-section wsl.conf (systemd, user, interop, network) — needs a wsl --terminate afterward"
+    else
+      note "-> not WSL: init has no fix for a Linux that runs without systemd;"
+      note "   boot it with systemd (or use a systemd-based system), then re-run"
     fi
     # off-WSL: no wsl.conf to write; a real Ubuntu install without
     # systemd running is a much deeper problem init won't guess at
   fi
 
   if ! is_wsl; then
-    ok "not WSL — skipping wsl.conf checks (not applicable)"
+    ok wsl.conf "not WSL — skipping wsl.conf checks (not applicable)"
     return
   fi
 
   if grep -qs "generateResolvConf[[:space:]]*=[[:space:]]*false" "$WSL_CONF" 2>/dev/null; then
-    ok "wsl.conf disables resolv.conf generation"
+    ok wsl.resolv_generation "wsl.conf disables resolv.conf generation"
   else
-    miss "wsl.conf missing [network] generateResolvConf=false"
+    miss wsl.resolv_generation "wsl.conf missing [network] generateResolvConf=false"
     propose fix_wsl_conf "write the four-section wsl.conf — needs a wsl --terminate afterward"
   fi
   if grep -qs "appendWindowsPath[[:space:]]*=[[:space:]]*false" "$WSL_CONF" 2>/dev/null; then
-    ok "wsl.conf strips the Windows interop PATH"
+    ok wsl.interop_path "wsl.conf strips the Windows interop PATH"
   else
-    warn "wsl.conf does not set appendWindowsPath=false — Windows CLIs (incl. Desktop's docker) leak onto PATH"
+    warn wsl.interop_path "wsl.conf does not set appendWindowsPath=false — Windows CLIs (incl. Desktop's docker) leak onto PATH"
   fi
 }
 
@@ -231,9 +312,9 @@ check_dns() {
     # wrong, not just unnecessary. Trust the live resolver instead
     # of inspecting resolv.conf's contents at all.
     if timeout 8 getent hosts download.docker.com >/dev/null 2>&1; then
-      ok "DNS resolves (download.docker.com)"
+      ok dns.resolves "DNS resolves (download.docker.com)"
     else
-      miss "DNS does not resolve download.docker.com"
+      miss dns.resolves "DNS does not resolve download.docker.com"
       note "-> not WSL, so this isn't the known WSL DNS-proxy issue;"
       note "   check this machine's network/resolver configuration directly"
       note "   (init won't guess at the right fix on an unfamiliar network)"
@@ -243,28 +324,28 @@ check_dns() {
 
   local broken=""
   if [ -L "$RESOLV_CONF" ]; then
-    miss "resolv.conf is a symlink (auto-generated — form 1 of the DNS demon)"; broken=1
+    miss dns.resolv_conf "resolv.conf is a symlink (auto-generated — form 1 of the DNS demon)"; broken=1
   elif grep -qs "10\.255\.255\.254" "$RESOLV_CONF" 2>/dev/null; then
-    miss "resolv.conf points at WSL's proxy 10.255.255.254 (form 1b)"; broken=1
+    miss dns.resolv_conf "resolv.conf points at WSL's proxy 10.255.255.254 (form 1b)"; broken=1
   elif grep -qs "127\.0\.0\.53" "$RESOLV_CONF" 2>/dev/null; then
-    miss "resolv.conf points at systemd-resolved's stub 127.0.0.53 (form 2 — WSL-specific: its upstream is a dead NAT proxy here)"; broken=1
+    miss dns.resolv_conf "resolv.conf points at systemd-resolved's stub 127.0.0.53 (form 2 — WSL-specific: its upstream is a dead NAT proxy here)"; broken=1
   elif [ -f "$RESOLV_CONF" ]; then
-    ok "resolv.conf is a static file ($(grep -m1 '^nameserver' "$RESOLV_CONF" 2>/dev/null || echo 'no nameserver?'))"
+    ok dns.resolv_conf "resolv.conf is a static file ($(grep -m1 '^nameserver' "$RESOLV_CONF" 2>/dev/null || echo 'no nameserver?'))"
     if command -v lsattr >/dev/null 2>&1 && lsattr "$RESOLV_CONF" 2>/dev/null | grep -q '^....i'; then
-      ok "resolv.conf is chattr-locked (survives boots)"
+      ok dns.locked "resolv.conf is chattr-locked (survives boots)"
     else
-      warn "resolv.conf not chattr-locked — systemd-resolved re-symlinks unlocked files on boot"
+      warn dns.locked "resolv.conf not chattr-locked — systemd-resolved re-symlinks unlocked files on boot"
       propose fix_dns "lock DNS permanently (disable systemd-resolved, static 1.1.1.1/1.0.0.1, chattr +i)"
     fi
   else
-    miss "resolv.conf missing entirely"; broken=1
+    miss dns.resolv_conf "resolv.conf missing entirely"; broken=1
   fi
   [ -z "$broken" ] || propose fix_dns "apply the durable DNS fix (disable systemd-resolved, static file, chattr +i)"
   # Live probe — wrapped in timeout (nothing here is trusted to fail fast)
   if timeout 8 getent hosts download.docker.com >/dev/null 2>&1; then
-    ok "DNS resolves (download.docker.com)"
+    ok dns.resolves "DNS resolves (download.docker.com)"
   else
-    miss "DNS does not resolve download.docker.com (probe timed out or failed)"
+    miss dns.resolves "DNS does not resolve download.docker.com (probe timed out or failed)"
     [ -n "$NEXT_ACTION" ] || propose fix_dns "apply the durable DNS fix"
   fi
 }
@@ -289,14 +370,14 @@ check_apt_net() {
   ms=$(( (t1 - t0) / 1000000 ))
 
   if [ "$probe_ok" = "1" ] && [ "$ms" -lt 3000 ]; then
-    ok "apt mirror ($scheme) responds fine (${ms}ms)"
+    ok apt.mirror "apt mirror ($scheme) responds fine (${ms}ms)"
     return
   fi
 
   if [ "$probe_ok" = "1" ]; then
-    warn "apt mirror ($scheme) is slow (${ms}ms) — a firewall may be throttling it"
+    warn apt.mirror "apt mirror ($scheme) is slow (${ms}ms) — a firewall may be throttling it"
   else
-    warn "apt mirror ($scheme) connection failed or stalled"
+    warn apt.mirror "apt mirror ($scheme) connection failed or stalled"
   fi
 
   if [ "$scheme" = "https" ]; then
@@ -311,13 +392,13 @@ check_apt_net() {
 
 check_basics() {
   if git config --global user.name >/dev/null 2>&1 && git config --global user.email >/dev/null 2>&1; then
-    ok "git identity set ($(git config --global user.name))"
+    ok git.identity "git identity set ($(git config --global user.name))"
   else
-    miss "git identity not set (setup.sh's commits need it)"
+    miss git.identity "git identity not set (setup.sh's commits need it)"
     propose fix_git_identity "set git user.name / user.email"
   fi
-  if command -v bats >/dev/null 2>&1; then ok "bats installed"; else
-    miss "bats not installed (run.sh test / check_all need it)"
+  if command -v bats >/dev/null 2>&1; then ok bats.installed "bats installed"; else
+    miss bats.installed "bats not installed (run.sh test / check_all need it)"
     propose fix_bats "apt install bats"
   fi
 }
@@ -342,23 +423,23 @@ check_docker() {
   case "$flavor" in
     native)
       if timeout 10 docker info >/dev/null 2>&1; then
-        ok "native docker-ce, daemon reachable, group membership live"
+        ok docker.backend "native docker-ce, daemon reachable, group membership live"
       elif sudo -n true 2>/dev/null && sudo docker info >/dev/null 2>&1; then
-        miss "daemon runs but this session lacks the docker group"
+        miss docker.backend "daemon runs but this session lacks the docker group"
         note "-> wsl --terminate this distro from Windows, re-enter, re-run init"
       else
-        miss "docker CLI present but daemon not reachable"
+        miss docker.backend "docker CLI present but daemon not reachable"
         propose fix_docker "run migrate_docker_backend.sh --migrate (starts/repairs the native backend)"
       fi ;;
     windows-interop)
-      miss "only Desktop's WINDOWS CLI leaks through interop PATH — no docker in this distro"
+      miss docker.backend "only Desktop's WINDOWS CLI leaks through interop PATH — no docker in this distro"
       propose fix_docker "install native docker-ce via migrate_docker_backend.sh --migrate" ;;
     desktop)
-      miss "docker resolves to the Docker Desktop shim (WSL integration is ON)"
+      miss docker.backend "docker resolves to the Docker Desktop shim (WSL integration is ON)"
       note "-> turn integration OFF for this distro (Desktop GUI) before installing native docker-ce"
       note "   (or stay on Desktop deliberately — then init's docker phase is done: re-run with the toggle as you want it)" ;;
     none)
-      miss "no docker CLI at all"
+      miss docker.backend "no docker CLI at all"
       propose fix_docker "install native docker-ce via migrate_docker_backend.sh --migrate" ;;
   esac
 }
@@ -368,28 +449,28 @@ check_docker() {
 check_workspace() {
   if [ -n "$ROOT_PROBLEM" ]; then
     # only reachable in --check (a real run exits before the scan)
-    miss "workspace root $WORKSPACE_ROOT is unusable: $ROOT_PROBLEM"
+    miss workspace.root "workspace root $WORKSPACE_ROOT is unusable: $ROOT_PROBLEM"
     note "-> pass --dir <path> (or set INIT_WORKSPACE_ROOT) to pick another"
     return
   fi
   if [ -x "$RUN_SH" ]; then
-    ok "workspace bootstrapped ($WORKSPACE_ROOT)"
+    ok workspace.bootstrapped "workspace bootstrapped ($WORKSPACE_ROOT)"
     # The load-bearing assumption nothing else watches: the staged
     # bootstrap copy vs the workspace's canonical one.
     local ws_setup="$WORKSPACE_ROOT/infrastructure/bootstrap/setup.sh"
     if [ -f "$ws_setup" ] && [ -f "$SCRIPT_DIR/setup.sh" ]; then
       if cmp -s "$ws_setup" "$SCRIPT_DIR/setup.sh"; then
-        ok "staged setup.sh matches the workspace's bootstrap copy"
+        ok workspace.staged_setup "staged setup.sh matches the workspace's bootstrap copy"
       else
-        warn "staged setup.sh DIFFERS from $ws_setup — reconcile ONE direction before trusting either (see setup.sh --verify's rule)"
+        warn workspace.staged_setup "staged setup.sh DIFFERS from $ws_setup — reconcile ONE direction before trusting either (see setup.sh --verify's rule)"
       fi
     fi
   else
     if [ -f "$SCRIPT_DIR/setup.sh" ]; then
-      miss "no bootstrapped workspace yet"
+      miss workspace.bootstrapped "no bootstrapped workspace yet"
       propose fix_workspace "run setup.sh (creates the whole workspace at $WORKSPACE_ROOT; needs docker green above)"
     else
-      miss "no workspace AND no setup.sh next to init.sh — stage the bootstrap files here first"
+      miss workspace.bootstrapped "no workspace AND no setup.sh next to init.sh — stage the bootstrap files here first"
     fi
   fi
 }
@@ -399,18 +480,18 @@ check_workspace() {
 check_credentials() {
   local c="$SECRETS_DIR/claude-home/.credentials.json"
   local x="$SECRETS_DIR/codex-home/auth.json"
-  if [ -s "$c" ]; then ok "Claude Code credential on disk"; else
-    miss "no Claude Code credential"
+  if [ -s "$c" ]; then ok credentials.claude "Claude Code credential on disk"; else
+    miss credentials.claude "no Claude Code credential"
     propose walk_logins "walk the sandbox login flow (claude + codex)"
   fi
-  if [ -s "$x" ]; then ok "Codex credential on disk"; else
-    miss "no Codex credential"
+  if [ -s "$x" ]; then ok credentials.codex "Codex credential on disk"; else
+    miss credentials.codex "no Codex credential"
     propose walk_logins "walk the sandbox login flow (claude + codex)"
   fi
   if [ -s "$SECRETS_DIR/claude-home/settings.json" ] && grep -qs '"model"' "$SECRETS_DIR/claude-home/settings.json"; then
-    ok "Claude default model set ($(grep -o '"model"[^,}]*' "$SECRETS_DIR/claude-home/settings.json" | head -1))"
+    ok claude.default_model "Claude default model set ($(grep -o '"model"[^,}]*' "$SECRETS_DIR/claude-home/settings.json" | head -1))"
   else
-    warn "no default-model override — Claude Code will use its MOST EXPENSIVE model"
+    warn claude.default_model "no default-model override — Claude Code will use its MOST EXPENSIVE model"
     note "-> echo '{\"model\": \"haiku\"}' > $SECRETS_DIR/claude-home/settings.json (or pick in an interactive claude session)"
   fi
 }
@@ -420,15 +501,15 @@ check_credentials() {
 check_hermes() {
   local cfg="$SECRETS_DIR/hermes-home/config.yaml"
   if grep -qs "custom_providers" "$cfg" 2>/dev/null; then
-    ok "Hermes provider configured"
+    ok hermes.provider "Hermes provider configured"
   else
-    miss "Hermes has no provider (config.yaml missing/unset — a stale bundled template may lurk in the image)"
+    miss hermes.provider "Hermes has no provider (config.yaml missing/unset — a stale bundled template may lurk in the image)"
     propose walk_hermes "launch run.sh hermes and run 'hermes setup' inside (BEFORE dashboard_auth — setup wipes basic_auth)"
   fi
   if grep -qs "basic_auth" "$cfg" 2>/dev/null; then
-    ok "dashboard basic_auth configured"
+    ok hermes.dashboard_auth "dashboard basic_auth configured"
   else
-    miss "no dashboard password"
+    miss hermes.dashboard_auth "no dashboard password"
     # only offer once a provider exists — the ORDER rule, enforced
     if grep -qs "custom_providers" "$cfg" 2>/dev/null; then
       propose walk_dashboard_auth "run run.sh dashboard_auth (safe now: provider already set)"
@@ -456,6 +537,7 @@ EOF
   echo "wsl.conf written (previous version backed up alongside, if any)."
   echo "NOW, from Windows PowerShell:  wsl --terminate <this-distro>"
   echo "Re-enter the distro and run init.sh again — it resumes from here."
+  [ "$YES" = "1" ] && return 0     # --yes reports this as a step that needs you
   exit 0
 }
 
@@ -495,8 +577,13 @@ fix_apt_net() {
 
 fix_git_identity() {
   local n e
-  read -r -p "git user.name: " n
-  read -r -p "git user.email: " e
+  if [ "$YES" = "1" ]; then
+    # --yes never reads stdin; run_yes only gets here with both set
+    n="${INIT_GIT_NAME:-}"; e="${INIT_GIT_EMAIL:-}"
+  else
+    read -r -p "git user.name: " n
+    read -r -p "git user.email: " e
+  fi
   git config --global user.name "$n"
   git config --global user.email "$e"
 }
@@ -509,6 +596,7 @@ fix_docker() {
     echo
     echo "If a docker-group line was printed above:  wsl --terminate <distro>,"
     echo "re-enter, re-run init.sh — it resumes from here."
+    [ "$YES" = "1" ] && return 0   # --yes re-scans and decides what comes next
     exit 0
   else
     echo "migrate_docker_backend.sh not found next to init.sh — stage it here first."
@@ -604,28 +692,179 @@ walk_dashboard_auth() { [ -x "$RUN_SH" ] && bash "$RUN_SH" dashboard_auth; }
 
 # ══ Main ═════════════════════════════════════════════════════════
 
-echo "Workspace root: $WORKSPACE_ROOT  [$ROOT_SOURCE]"
-[ "$ROOT_SOURCE" != "default" ] || echo "  (not asked: non-interactive or --check; a real run on a TTY asks where)"
-echo "== init: machine environment =="
-check_systemd
-check_dns
-check_apt_net
-check_basics
-echo "== init: docker backend =="
-check_docker
-echo "== init: workspace =="
-check_workspace
-echo "== init: credentials =="
-check_credentials
-echo "== init: hermes =="
-check_hermes
-echo
+scan() {
+  NEXT_ACTION=""; NEXT_LABEL=""
+  C_ID=(); C_STATE=(); C_MSG=(); C_ACTION=(); C_FIX=(); C_NOTES=()
+  hdr "Workspace root: $WORKSPACE_ROOT  [$ROOT_SOURCE]"
+  [ "$ROOT_SOURCE" != "default" ] || hdr "  (not asked: non-interactive or --check; a real run on a TTY asks where)"
+  hdr "== init: machine environment =="
+  check_systemd
+  check_dns
+  check_apt_net
+  check_basics
+  hdr "== init: docker backend =="
+  check_docker
+  hdr "== init: workspace =="
+  check_workspace
+  hdr "== init: credentials =="
+  check_credentials
+  hdr "== init: hermes =="
+  check_hermes
+  hdr ""
+}
+
+count_missing() {
+  local i n=0
+  for i in "${!C_STATE[@]}"; do [ "${C_STATE[$i]}" != "missing" ] || n=$((n + 1)); done
+  echo "$n"
+}
+
+# What a person has to do for a step no script can do.
+instruction_for() {
+  case "$1" in
+    walk_logins)
+      local s=""
+      [ -s "$SECRETS_DIR/claude-home/.credentials.json" ] || s="$RUN_SH login claude"
+      [ -s "$SECRETS_DIR/codex-home/auth.json" ] || s="${s:+$s   then   }$RUN_SH login codex"
+      echo "Sign in (each command prints a link to open in a browser): $s" ;;
+    walk_hermes)
+      echo "Run: $RUN_SH hermes   and inside it: hermes setup   (Full setup -> Custom endpoint -> http://ollama:11434/v1 -> Chat Completions -> pick the local model -> name it Ollama-Local), then exit" ;;
+    walk_dashboard_auth)
+      echo "Set the dashboard password: $RUN_SH dashboard_auth" ;;
+    fix_git_identity)
+      echo "Set a git identity: git config --global user.name \"Your Name\" && git config --global user.email you@example.com   (or pass INIT_GIT_NAME and INIT_GIT_EMAIL to init.sh --yes)" ;;
+    sudo)
+      echo "This step needs administrator rights and sudo asked for a password. Run: sudo -v   in this terminal, then re-run" ;;
+    fix_wsl_conf)
+      echo "wsl.conf was written. From Windows PowerShell: wsl --terminate <this-distro>   then re-enter the distro" ;;
+  esac
+}
+
+json_or_null() { if [ -n "$1" ]; then json_str "$1"; else printf 'null'; fi; }
+json_lines() {  # newline-separated text -> JSON array of strings
+  local line first=1
+  printf '['
+  if [ -n "$1" ]; then
+    while IFS= read -r line; do
+      [ "$first" = "1" ] || printf ','
+      first=0
+      json_str "$line"
+    done <<< "$1"
+  fi
+  printf ']'
+}
+
+print_json() {
+  local i first=1 missing
+  missing="$(count_missing)"
+  printf '{"schema":1,"workspace_root":%s,"root_source":%s,"wsl":%s,"all_ok":%s,"checks":[' \
+    "$(json_str "$WORKSPACE_ROOT")" "$(json_str "$ROOT_SOURCE")" \
+    "$(is_wsl && echo true || echo false)" "$([ "$missing" = "0" ] && echo true || echo false)"
+  for i in "${!C_ID[@]}"; do
+    [ "$first" = "1" ] || printf ','
+    first=0
+    printf '{"id":%s,"state":%s,"message":%s,"fix":%s,"action":%s,"notes":%s}' \
+      "$(json_str "${C_ID[$i]}")" "$(json_str "${C_STATE[$i]}")" "$(json_str "${C_MSG[$i]}")" \
+      "$(json_or_null "${C_FIX[$i]}")" "$(json_or_null "${C_ACTION[$i]}")" "$(json_lines "${C_NOTES[$i]}")"
+  done
+  printf '],"next":'
+  if [ -n "$NEXT_ACTION" ]; then
+    printf '{"action":%s,"label":%s}' "$(json_str "$NEXT_ACTION")" "$(json_str "$NEXT_LABEL")"
+  else
+    printf 'null'
+  fi
+  printf '}\n'
+}
+
+needs_user() {  # $1 step  $2 what is wrong  $3 what to do
+  echo
+  echo "NEEDS YOU: $2"
+  echo "  $3"
+  echo "Then run the same command again — init resumes from here. (exit code 3)"
+  progress "$1" "needs_user" "$2" "$3"
+  exit 3
+}
+
+run_yes() {
+  local last="" passes=0 i block act rc
+  while :; do
+    scan
+    QUIET=1                          # later passes: only the steps are shown
+    # Dependency order: the first check that is missing and has no fix
+    # a script can apply stops the run, even if a later one is fixable.
+    block=-1; act=-1
+    for i in "${!C_ID[@]}"; do
+      if [ "$act" -lt 0 ] && [ -n "${C_ACTION[$i]}" ]; then act=$i; fi
+      if [ "$block" -lt 0 ] && [ "${C_STATE[$i]}" = "missing" ] && [ -z "${C_ACTION[$i]}" ]; then block=$i; fi
+    done
+    if [ "$block" -ge 0 ] && { [ "$act" -lt 0 ] || [ "$block" -lt "$act" ]; }; then
+      needs_user "${C_ID[$block]}" "${C_MSG[$block]}" \
+        "$(printf '%s' "${C_NOTES[$block]:-init has no fix for this one: resolve it yourself}" | tr '\n' ' ' | tr -s ' ')"
+    fi
+    if [ -z "$NEXT_ACTION" ]; then
+      echo "All green — this machine is fully set up."
+      [ ! -x "$RUN_SH" ] || echo "Day-to-day runner:  $RUN_SH"
+      progress "finish" "ok" "this machine is fully set up"
+      exit 0
+    fi
+    if [ "$NEXT_ACTION" = "$last" ]; then
+      echo "ERROR: '$NEXT_LABEL' was applied but its check still fails. Stopping." >&2
+      progress "$NEXT_ACTION" "error" "the fix was applied but its check still fails: $NEXT_LABEL"
+      exit 1
+    fi
+    passes=$((passes + 1))
+    if [ "$passes" -gt 15 ]; then
+      echo "ERROR: too many steps without reaching a finished state. Stopping." >&2
+      progress "$NEXT_ACTION" "error" "too many steps without reaching a finished state"
+      exit 1
+    fi
+    case "$NEXT_ACTION" in
+      walk_logins|walk_hermes|walk_dashboard_auth)
+        needs_user "$NEXT_ACTION" "$NEXT_LABEL" "$(instruction_for "$NEXT_ACTION")" ;;
+      fix_git_identity)
+        if [ -z "${INIT_GIT_NAME:-}" ] || [ -z "${INIT_GIT_EMAIL:-}" ]; then
+          needs_user "$NEXT_ACTION" "git identity not set" "$(instruction_for fix_git_identity)"
+        fi ;;
+      fix_wsl_conf|fix_dns|fix_apt_net|fix_bats|fix_docker)
+        if ! sudo -n true 2>/dev/null; then
+          needs_user "$NEXT_ACTION" "$NEXT_LABEL" "$(instruction_for sudo)"
+        fi ;;
+    esac
+    echo "==> $NEXT_LABEL"
+    progress "$NEXT_ACTION" "running" "$NEXT_LABEL"
+    rc=0
+    "$NEXT_ACTION" </dev/null || rc=$?
+    if [ "$NEXT_ACTION" = "fix_wsl_conf" ]; then
+      needs_user "$NEXT_ACTION" "wsl.conf written; the distro has to be restarted" "$(instruction_for fix_wsl_conf)"
+    fi
+    progress "$NEXT_ACTION" "$([ "$rc" -eq 0 ] && echo done || echo failed)" "$NEXT_LABEL"
+    last="$NEXT_ACTION"
+  done
+}
+
+if [ "$JSON" = "1" ]; then
+  QUIET=1
+  scan
+  print_json
+  exit 0
+fi
+
+if [ "$YES" = "1" ]; then
+  run_yes
+fi
+
+scan
 
 if [ -z "$NEXT_ACTION" ]; then
-  echo "All green — this machine is fully set up."
-  if [ -x "$RUN_SH" ]; then
-    echo "Handing off to the day-to-day runner:  $RUN_SH"
-    echo "  (bare run.sh = interactive menu; quick_reference.md = cheat sheet)"
+  if [ "$(count_missing)" = "0" ]; then
+    echo "All green — this machine is fully set up."
+    if [ -x "$RUN_SH" ]; then
+      echo "Handing off to the day-to-day runner:  $RUN_SH"
+      echo "  (bare run.sh = interactive menu; quick_reference.md = cheat sheet)"
+    fi
+  else
+    echo "Not finished: $(count_missing) item(s) marked MISS above need you — follow"
+    echo "their \"->\" lines, then re-run. Nothing here is something init can fix itself."
   fi
   exit 0
 fi

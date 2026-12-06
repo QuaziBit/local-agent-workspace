@@ -508,3 +508,326 @@ stage_run() {   # $1 = source dir, $2 = workspace root
   run bash -c "sed -n '/^fix_workspace() {/,/^}/p' '$INIT' | grep -q '\[ -x \"\$RUN_SH\" \] && stage_into_workspace'"
   [ "$status" -eq 0 ]
 }
+
+# ── Machine-readable and unattended modes (notes/interfaces.md) ───
+# --check --json: the scan as one JSON object. --yes: apply every
+# offered fix without asking and without reading stdin, stopping with
+# exit code 3 at a step only a person can do. --yes --json-progress:
+# one JSON line per step. These are interfaces for a UI and for the
+# Windows bootstrap, so the tests pin shape and exit codes.
+#
+# The fixtures stand in for a machine: a stage folder with a copy of
+# init.sh and a stand-in setup.sh, and a bin folder of stub commands.
+
+# A machine where everything init checks is fine (not WSL).
+green_machine() {
+  export HOME="$TEST_HOME/home"; mkdir -p "$HOME" "$TEST_HOME/bin" "$TEST_HOME/stage"
+  export INIT_SYSTEMD_DIR="$TEST_HOME/systemd"; mkdir -p "$INIT_SYSTEMD_DIR"
+  export INIT_STATE_FILE="$TEST_HOME/state"
+  cp "$INIT" "$TEST_HOME/stage/init.sh"
+  STAGED="$TEST_HOME/stage/init.sh"
+  # stand-in setup.sh: creates just enough to count as a workspace
+  cat > "$TEST_HOME/stage/setup.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "setup.sh called root=$INIT_WORKSPACE_ROOT" >> "$STUB_LOG"
+mkdir -p "$INIT_WORKSPACE_ROOT/infrastructure/scripts"
+printf '#!/usr/bin/env bash\necho "run.sh $*"\n' > "$INIT_WORKSPACE_ROOT/infrastructure/scripts/run.sh"
+chmod +x "$INIT_WORKSPACE_ROOT/infrastructure/scripts/run.sh"
+STUB
+  export STUB_LOG="$TEST_HOME/stub.log"; : > "$STUB_LOG"
+  local c
+  for c in getent curl bats docker; do
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "$STUB_LOG"\nexit 0\n' "$c" > "$TEST_HOME/bin/$c"
+  done
+  # sudo: runs the command unless STUB_SUDO_FAIL=1 (a password would be needed)
+  cat > "$TEST_HOME/bin/sudo" <<'STUB'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$STUB_LOG"
+[ "${STUB_SUDO_FAIL:-0}" = "1" ] && exit 1
+[ "$1" = "-n" ] && shift
+[ "$1" = "true" ] && exit 0
+"$@"
+STUB
+  chmod +x "$TEST_HOME/bin/"*
+  export PATH="$TEST_HOME/bin:$PATH"
+  git config --global user.name "T"; git config --global user.email "t@example.com"
+  bash "$TEST_HOME/stage/setup.sh"; : > "$STUB_LOG"
+  mkdir -p "$INIT_SECRETS_DIR/claude-home" "$INIT_SECRETS_DIR/codex-home" "$INIT_SECRETS_DIR/hermes-home"
+  echo '{"x":1}' > "$INIT_SECRETS_DIR/claude-home/.credentials.json"
+  echo '{"x":1}' > "$INIT_SECRETS_DIR/codex-home/auth.json"
+  echo '{"model": "haiku"}' > "$INIT_SECRETS_DIR/claude-home/settings.json"
+  printf 'custom_providers:\n  - x\ndashboard:\n  basic_auth: y\n' > "$INIT_SECRETS_DIR/hermes-home/config.yaml"
+}
+is_json() { python3 -c 'import json,sys; json.load(sys.stdin)'; }
+jget() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
+
+@test "json: --check --json is exactly one JSON object on stdout, on a bare machine" {
+  run bash -c 'bash "$1" --check --json 2>/dev/null' _ "$INIT"
+  [ "$status" -eq 0 ]
+  is_json <<<"$output"
+  [ "$(jget 'd["schema"]' <<<"$output")" = "1" ]
+  [ "$(jget 'd["all_ok"]' <<<"$output")" = "False" ]
+  [ "$(jget 'd["workspace_root"]' <<<"$output")" = "$INIT_WORKSPACE_ROOT" ]
+  [[ "$output" != *"== init:"* ]]                       # no human text mixed in
+}
+
+@test "json: every check has the documented fields, a known state and a unique id" {
+  run bash -c 'bash "$1" --check --json 2>/dev/null' _ "$INIT"
+  python3 - "$output" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+ids = [c["id"] for c in d["checks"]]
+assert len(ids) == len(set(ids)), ids
+assert len(ids) >= 10, ids
+for c in d["checks"]:
+    assert set(c) == {"id", "state", "message", "fix", "action", "notes"}, c
+    assert c["state"] in ("ok", "missing", "warn", "error"), c
+    assert isinstance(c["notes"], list) and c["message"], c
+    assert (c["fix"] is None) == (c["action"] is None), c
+PY
+}
+
+@test "json: the check ids are the documented stable set (renaming one breaks callers)" {
+  local want="apt.mirror bats.installed claude.default_model credentials.claude credentials.codex dns.locked dns.resolv_conf dns.resolves docker.backend git.identity hermes.dashboard_auth hermes.provider systemd.running workspace.bootstrapped workspace.root workspace.staged_setup wsl.conf wsl.interop_path wsl.resolv_generation"
+  local have; have="$(grep -oE '\b(ok|miss|warn) [a-z_]+\.[a-z_]+ "' "$INIT" | awk '{print $2}' | sort -u | tr '\n' ' ')"
+  [ "${have% }" = "$want" ]
+  # in a repo checkout, the documented list has to match too (the copy
+  # staged into <workspace>/init/ has no notes folder next to it)
+  local doc="$BATS_TEST_DIRNAME/../notes/interfaces.md" id
+  if [ -f "$doc" ]; then
+    for id in $want; do grep -qF "\`$id\`" "$doc"; done
+  fi
+}
+
+@test "json: a fully set-up machine reports all_ok true and next null" {
+  green_machine
+  run bash -c 'bash "$1" --check --json 2>/dev/null' _ "$STAGED"
+  [ "$status" -eq 0 ]
+  [ "$(jget 'd["all_ok"]' <<<"$output")" = "True" ]
+  [ "$(jget 'd["next"]' <<<"$output")" = "None" ]
+  [ "$(jget 'sorted(set(c["state"] for c in d["checks"]))' <<<"$output")" = "['ok']" ]
+}
+
+@test "json: a broken WSL machine parses, names the fix as next, and keeps the notes as a list" {
+  wsl_proc_version
+  echo "nameserver 10.255.255.254" > "$INIT_RESOLV_CONF"
+  run bash -c 'bash "$1" --check --json 2>/dev/null' _ "$INIT"
+  is_json <<<"$output"
+  [ "$(jget 'd["wsl"]' <<<"$output")" = "True" ]
+  [ "$(jget '[c["state"] for c in d["checks"] if c["id"]=="dns.resolv_conf"][0]' <<<"$output")" = "missing" ]
+  [[ "$(jget 'd["next"]["action"]' <<<"$output")" == fix_* ]]
+}
+
+@test "json: messages with quotes and backslashes still produce valid JSON" {
+  green_machine
+  rm "$INIT_SECRETS_DIR/claude-home/settings.json"        # this warning's note contains {"model": "haiku"}
+  git config --global user.name 'A "quoted" \ name'
+  run bash -c 'bash "$1" --check --json 2>/dev/null' _ "$STAGED"
+  is_json <<<"$output"
+  [[ "$(jget '[c["message"] for c in d["checks"] if c["id"]=="git.identity"][0]' <<<"$output")" == *'A "quoted" \ name'* ]]
+  [[ "$(jget '[c["notes"] for c in d["checks"] if c["id"]=="claude.default_model"][0]' <<<"$output")" == *'{"model": "haiku"}'* ]]
+}
+
+@test "json: --check --json writes nothing" {
+  local before after
+  before="$(find "$TEST_HOME" | sort)"
+  run bash "$INIT" --check --json
+  after="$(find "$TEST_HOME" | sort)"
+  [ "$before" = "$after" ]
+}
+
+@test "flags that contradict each other are usage errors" {
+  local args
+  for args in "--json" "--json-progress" "--check --json-progress" "--yes --check" "--yes --json"; do
+    # shellcheck disable=SC2086
+    run bash "$INIT" $args
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Usage:"* ]]
+  done
+}
+
+@test "the plain --check report is unchanged by the new plumbing" {
+  wsl_proc_version
+  echo "nameserver 10.255.255.254" > "$INIT_RESOLV_CONF"
+  run bash "$INIT" --check
+  [[ "$output" == *"== init: machine environment =="* ]]
+  [[ "$output" == *"  MISS  resolv.conf points at WSL's proxy 10.255.255.254 (form 1b)"* ]]
+  [[ "$output" == *"Next step: "* ]]
+  [[ "$output" == *"(--check mode: nothing changed. Run without --check to act.)"* ]]
+}
+
+@test "text mode no longer says All green while something it cannot fix is still missing" {
+  green_machine
+  rmdir "$INIT_SYSTEMD_DIR"                                # no systemd, not WSL: no fix exists
+  run bash "$STAGED" --check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"MISS  systemd not running"* ]]
+  [[ "$output" != *"All green"* ]]
+  [[ "$output" == *"Not finished: 1 item(s) marked MISS"* ]]
+}
+
+@test "yes: a fully set-up machine finishes with exit 0 and changes nothing" {
+  green_machine
+  local before; before="$(find "$TEST_HOME" -type f -not -name stub.log | sort | xargs sha256sum | sha256sum)"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"All green"* ]]
+  [ "$(find "$TEST_HOME" -type f -not -name stub.log | sort | xargs sha256sum | sha256sum)" = "$before" ]
+  refute_in_log 'setup.sh called'
+}
+
+refute_in_log() { if grep -q -- "$1" "$STUB_LOG"; then echo "unexpected in stub log: $1"; return 1; fi; }
+
+@test "yes: never reads stdin, even when a fix would normally ask" {
+  green_machine
+  git config --global --unset user.name
+  # stdin holds answers that would be consumed if anything read it
+  run bash -c 'printf "Someone\nsomeone@example.com\ny\ny\n" | { bash "$1" --yes; echo "rc=$?"; cat | wc -l; }' _ "$STAGED"
+  [[ "$output" == *"rc=3"* ]]
+  [[ "$output" == *"NEEDS YOU: git identity not set"* ]]
+  [ "$(tail -n 1 <<<"$output" | tr -d ' ')" = "4" ]        # all four lines still unread
+  [ -z "$(git config --global user.name || true)" ]
+}
+
+@test "yes: INIT_GIT_NAME and INIT_GIT_EMAIL let the git identity step run unattended" {
+  green_machine
+  git config --global --unset user.name; git config --global --unset user.email
+  INIT_GIT_NAME="Ada L" INIT_GIT_EMAIL="ada@example.com" run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 0 ]
+  [ "$(git config --global user.name)" = "Ada L" ]
+  [ "$(git config --global user.email)" = "ada@example.com" ]
+}
+
+@test "yes: a missing workspace is bootstrapped without a question, then it stops at sign-in with the exact commands" {
+  green_machine
+  rm -rf "$INIT_WORKSPACE_ROOT" "$INIT_SECRETS_DIR/claude-home/.credentials.json" "$INIT_SECRETS_DIR/codex-home/auth.json"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  grep -q "setup.sh called root=$INIT_WORKSPACE_ROOT" "$STUB_LOG"
+  [ -x "$INIT_WORKSPACE_ROOT/infrastructure/scripts/run.sh" ]
+  [[ "$output" == *"NEEDS YOU:"* ]]
+  [[ "$output" == *"infrastructure/scripts/run.sh login claude"* ]]
+  [[ "$output" == *"infrastructure/scripts/run.sh login codex"* ]]
+  [[ "$output" == *"exit code 3"* ]]
+}
+
+@test "yes: only the sign-in that is actually missing is asked for" {
+  green_machine
+  rm "$INIT_SECRETS_DIR/codex-home/auth.json"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"run.sh login codex"* ]]
+  [[ "$output" != *"run.sh login claude"* ]]
+}
+
+@test "yes: the Hermes setup and dashboard password steps are handed to the person, in order" {
+  green_machine
+  : > "$INIT_SECRETS_DIR/hermes-home/config.yaml"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"hermes setup"* ]]
+  [[ "$output" != *"Set the dashboard password"* ]]       # order rule: setup first
+  printf 'custom_providers:\n  - x\n' > "$INIT_SECRETS_DIR/hermes-home/config.yaml"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"run.sh dashboard_auth"* ]]
+}
+
+@test "yes: a step that needs a sudo password stops before changing anything" {
+  green_machine
+  rm "$TEST_HOME/bin/bats"
+  PATH="$TEST_HOME/bin:/usr/bin:/bin" STUB_SUDO_FAIL=1 run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"sudo -v"* ]]
+  refute_in_log 'apt-get'
+}
+
+@test "yes: a fix that does not fix is an error (exit 1), not a loop" {
+  green_machine
+  rm "$TEST_HOME/bin/bats"
+  printf '#!/usr/bin/env bash\necho "apt-get $*" >> "$STUB_LOG"\nexit 0\n' > "$TEST_HOME/bin/apt-get"
+  chmod +x "$TEST_HOME/bin/apt-get"
+  PATH="$TEST_HOME/bin:/usr/bin:/bin" run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"was applied but its check still fails"* ]]
+  [ "$(grep -c '^apt-get install -y bats' "$STUB_LOG")" -eq 1 ]    # tried once, not over and over
+}
+
+@test "yes: on WSL the wsl.conf step is applied, then it stops for the wsl --terminate" {
+  green_machine
+  wsl_proc_version
+  printf 'nameserver 1.1.1.1\n' > "$INIT_RESOLV_CONF"
+  run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  grep -q 'generateResolvConf=false' "$INIT_WSL_CONF"
+  grep -q 'systemd=true' "$INIT_WSL_CONF"
+  [[ "$output" == *"wsl --terminate"* ]]
+  refute_in_log 'setup.sh called'                           # nothing after it ran
+}
+
+@test "yes: a missing item with no fix stops the run even when a later item is fixable" {
+  green_machine
+  rmdir "$INIT_SYSTEMD_DIR"                                # no fix off-WSL
+  rm "$TEST_HOME/bin/bats"                                 # fixable, but comes later
+  PATH="$TEST_HOME/bin:/usr/bin:/bin" run bash "$STAGED" --yes < /dev/null
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"NEEDS YOU: systemd not running"* ]]
+  refute_in_log 'apt-get'
+}
+
+@test "yes: no question about where the workspace goes; the default or --dir is used" {
+  green_machine
+  rm -rf "$INIT_WORKSPACE_ROOT"
+  run env -u INIT_WORKSPACE_ROOT INIT_ASSUME_TTY=1 bash "$STAGED" --yes --dir "$TEST_HOME/elsewhere" < /dev/null
+  [[ "$output" != *"Where should the workspace live?"* ]]
+  grep -q "setup.sh called root=$TEST_HOME/elsewhere" "$STUB_LOG"
+  : > "$STUB_LOG"; rm -f "$INIT_STATE_FILE"; rm -rf "$TEST_HOME/elsewhere"
+  run env -u INIT_WORKSPACE_ROOT INIT_ASSUME_TTY=1 bash "$STAGED" --yes < /dev/null
+  [[ "$output" != *"Where should the workspace live?"* ]]
+  grep -q "setup.sh called root=$HOME/workspace" "$STUB_LOG"
+}
+
+@test "yes: an unusable workspace folder is an error (exit 1), with a progress line" {
+  green_machine
+  run bash -c 'env -u INIT_WORKSPACE_ROOT bash "$1" --yes --json-progress --dir /etc/x 2>/dev/null </dev/null' _ "$STAGED"
+  [ "$status" -eq 1 ]
+  is_json <<<"$output"
+  [ "$(jget 'd["state"]' <<<"$output")" = "error" ]
+}
+
+@test "progress: stdout is one JSON object per line and nothing else; the rest goes to stderr" {
+  green_machine
+  rm -rf "$INIT_WORKSPACE_ROOT" "$INIT_SECRETS_DIR/claude-home/.credentials.json"
+  bash "$STAGED" --yes --json-progress < /dev/null > "$TEST_HOME/out" 2> "$TEST_HOME/err" || true
+  [ -s "$TEST_HOME/out" ]
+  while IFS= read -r line; do is_json <<<"$line"; done < "$TEST_HOME/out"
+  grep -q '== init: machine environment ==' "$TEST_HOME/err"
+  if grep -q '== init:' "$TEST_HOME/out"; then return 1; fi
+  python3 - "$TEST_HOME/out" <<'PY'
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+assert all(l["schema"] == 1 and {"step", "state", "message"} <= set(l) for l in lines), lines
+states = [(l["step"], l["state"]) for l in lines]
+assert states[0] == ("fix_workspace", "running"), states
+assert states[1] == ("fix_workspace", "done"), states
+assert states[-1] == ("walk_logins", "needs_user"), states
+assert "login claude" in lines[-1]["instruction"], lines[-1]
+PY
+}
+
+@test "progress: a finished machine ends with a single finish/ok line and exit 0" {
+  green_machine
+  run bash -c 'bash "$1" --yes --json-progress 2>/dev/null </dev/null' _ "$STAGED"
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <<<"$output")" -eq 1 ]
+  [ "$(jget '(d["step"], d["state"])' <<<"$output")" = "('finish', 'ok')" ]
+}
+
+@test "the interactive run still asks before acting (--yes is opt-in)" {
+  green_machine
+  rm -rf "$INIT_WORKSPACE_ROOT"
+  run bash -c 'printf "n\n" | bash "$1"' _ "$STAGED"
+  [[ "$output" == *"Next step: run setup.sh"* ]]
+  [[ "$output" == *"Nothing changed."* ]]
+  refute_in_log 'setup.sh called'
+}
