@@ -94,8 +94,11 @@ real use.
 
 ## Not yet run where it counts
 
-Everything above was tested with a stubbed Docker, not on a real
-machine and not on GitHub. Before relying on it:
+The four bats suites have passed on GitHub's runner (real bats, a
+real Docker daemon, a non-root user), as reported from the Actions
+page. That confirms the tests; it does not exercise a real install:
+no image is built there and no container runs. The rest was tested
+with a stubbed Docker only. Before relying on it:
 Step-by-step version with expected output and an undo:
 `quick-test.md`.
 
@@ -132,10 +135,10 @@ Step-by-step version with expected output and an undo:
    write a file. The rebuild is also the first real test that the
    companion's download address is right for the pinned version: if
    it is not, the build stops at that step with a 404.
-7. **CI.** Push and look at the first run. Two things could be red
-   for reasons unrelated to this change: shellcheck may report errors
-   in scripts that were never linted, and some setup tests may behave
-   differently on a GitHub runner than on the laptop.
+7. **CI.** The test suites pass on the runner. The first run found
+   two `init.bats` tests that assumed no `bats` was installed on the
+   machine; fixed. Not yet confirmed here: the `lint` and `addresses`
+   jobs of the same workflow.
 
 ## Parked: external drive
 

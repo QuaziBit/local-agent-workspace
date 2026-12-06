@@ -273,7 +273,7 @@ warns only: it never blocks and never cleans. When Docker's data
 folder is not visible from the distro (the Docker Desktop backend),
 it says the check was skipped instead of guessing. 5 tests.
 
-### 1.5 CI on GitHub — S (built, first run pending)
+### 1.5 CI on GitHub — S (built)
 
 - GitHub Actions: `shellcheck` on every script, `init.bats` and
   `setup.bats` on `ubuntu-latest`. The runner has Docker and a normal
@@ -291,9 +291,9 @@ As built: `.github/workflows/ci.yml` with three jobs (shellcheck at
 error severity plus `bash -n`; `scripts/check-addresses.sh`; the three
 bats suites). The address check also allows entries in
 `scripts/address-allowlist.txt`, for strings that are the same on
-every machine. Still open until the first run on GitHub: whether
-shellcheck is clean on the older scripts, and which setup tests need
-a skip tag on a runner.
+every machine, and `mask-addresses.sh` does the replacing in the copy
+that is pushed. The bats suites pass on the runner with no skip tags
+needed. Not yet confirmed: the shellcheck job.
 
 ---
 
