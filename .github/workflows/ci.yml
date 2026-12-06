@@ -1,0 +1,48 @@
+# Runs on every push and pull request. Everything here can also be run
+# locally: shellcheck scripts/*.sh, scripts/check-addresses.sh, and
+# bats on the three suites (run.sh check_all covers the setup suite on
+# an installed workspace).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Errors only to begin with: the scripts predate this check, so
+      # warnings and style notes are tightened in later, not all at once.
+      - name: shellcheck (errors)
+        run: shellcheck --severity=error scripts/*.sh
+      - name: bash syntax
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+
+  addresses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: no machine-specific addresses
+        run: bash scripts/check-addresses.sh
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install bats
+        run: sudo apt-get update && sudo apt-get install -y bats
+      - name: git identity for the suites
+        run: |
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+      - name: check-addresses.bats
+        run: bats scripts/check-addresses.bats
+      - name: init.bats
+        run: bats scripts/init.bats
+      - name: setup.bats
+        run: bats scripts/setup.bats

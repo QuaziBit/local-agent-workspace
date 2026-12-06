@@ -105,7 +105,7 @@ docker compose --env-file ../workspace.env -f ollama.yaml -f hermes.yaml run --r
 **Confirmed working, current config** (both places from row 1 above):
 
 ```yaml
-base_url: http://<IPv4>:11434/v1
+base_url: http://<desktop-ip>:11434/v1
 ```
 
 That IP is DHCP-assigned — verify with `ipconfig` on the desktop if
@@ -232,7 +232,7 @@ which `base_url` is currently active in
   docker compose --env-file ../workspace.env -f ollama.yaml -f hermes_dashboard_with_claude.yaml up -d
   ```
 - **`base_url` pointing at a remote address** (e.g.
-  `http://<IPv4>:11434/v1`, the desktop) → omit it entirely, no
+  `http://<desktop-ip>:11434/v1`, the desktop) → omit it entirely, no
   idle local container:
   ```bash
   docker compose --env-file ../workspace.env -f hermes_dashboard_with_claude.yaml up -d
@@ -346,6 +346,47 @@ profiles (Ollama-only, no Claude/Codex) pull
 all — this fix doesn't reach them; they'd still need the manual
 `uv pip install` above, or a small dedicated Dockerfile, if `ddgs`
 is ever needed there.
+
+## 11. Claude Code says the OAuth session expired
+
+**Claude Code CLI: "Failed to authenticate: OAuth session expired and
+could not be refreshed"** — check host vs. container clock skew
+first: `date` on host vs. `docker exec <container> date`. WSL2
+containers can drift after sleep/resume, and OAuth validation is
+time-sensitive, so a valid session can read as expired. If clocks
+match, it's a genuine expired session: `run.sh login claude`, open
+the link, paste the code. One login covers every container. It then
+checks the result, including inside a running Hermes container; if
+that one still refuses, `run.sh down` and start it again.
+
+**"this login reached its time limit and cannot be renewed"** is the
+same situation with a different wording: a saved login has a maximum
+lifetime, after which it has to be made again. Same fix.
+
+`run.sh auth` shows the state of both tools at any time. What Hermes
+says about a failed delegation is its own summary; `run.sh auth`
+prints Claude Code's actual error.
+
+## 12. "Gateway connection failed; no local fallback"
+
+Seen on Hermes v0.23.4 when a chat profile (`run.sh hermes_codex`)
+was started while `dashboard_all` was running; the same profile
+started normally once the dashboard was stopped. Hermes now runs
+every chat through a gateway process and records the running gateway
+in its home folder, which all profiles share
+(`~/.secrets/hermes-home`). The likely mechanism: the chat container
+finds the dashboard's gateway in that record and cannot reach it
+from its own container. Observed once each way, not investigated
+further.
+
+Rule: one Hermes at a time. Use the dashboard (`dashboard_all`
+includes Claude Code and Codex), or `run.sh down` and then the chat
+profile. `run.sh` refuses to start a chat profile while a dashboard
+is running and prints this explanation;
+`HERMES_ALLOW_PARALLEL=1 run.sh <profile>` skips the check.
+
+Not checked: starting a dashboard while a chat profile is open, and
+two chat profiles at once.
 
 ## After any config.yaml or hermes.yaml edit
 

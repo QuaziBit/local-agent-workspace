@@ -58,6 +58,13 @@ side of it, and the rules that keep it there.
 how, with the real debugging trail), Open (loose ends), Possible
 (speculative ideas not started).
 
+**"Where is this project going, and what gets built next?"**
+→ `roadmap.md` — the phased build plan toward the North star (one
+central vault, any AI tool connected, each isolated): what each step
+touches, how it is tested, what "done" means.
+→ `handoff.md` — current state in one page: what is built, what is
+not merged yet, and the open decisions. Start here in a new session.
+
 **"I want the history — why things are built this way, or the full
 manual build steps."**
 → `reference/ai_dev_environment_architecture.md` — the original

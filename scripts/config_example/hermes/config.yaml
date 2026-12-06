@@ -1,7 +1,7 @@
 model:
   default: gemma4:e4b
   provider: custom:ollama-desktop
-  base_url: http://<IPv4>:11434/v1
+  base_url: http://<desktop-ip>:11434/v1
 database:
   journal_mode: wal
 agent:
@@ -103,7 +103,7 @@ dashboard:
   theme: default-large
   basic_auth:
     username: admin
-    password_hash: <password_hash>
+    password_hash: "<paste the hash printed by: run.sh dashboard_auth>"
   font: theme
 stt:
   enabled: true
@@ -225,7 +225,7 @@ custom_providers:
         context_length: 65536
         ollama_num_ctx: 65536
   - name: Ollama-Desktop
-    base_url: http://<IPv4>:11434/v1
+    base_url: http://<desktop-ip>:11434/v1
     model: gemma4:e4b
     api_mode: chat_completions
     models:
@@ -328,7 +328,7 @@ web:
 #   models available: gemma4:e2b (100% GPU, ~4s/turn on 6GB card)
 #
 # Desktop, over the LAN (current):
-#   base_url: http://<IPv4>:11434/v1
+#   base_url: http://<desktop-ip>:11434/v1
 #   models available: gemma4:e4b (fits fully in 8GB VRAM)
 #   requires: desktop Ollama app running, OLLAMA_HOST=0.0.0.0 set,
 #   Windows Firewall Block rules removed, Portmaster's Force Block
@@ -338,6 +338,6 @@ web:
 #   desktop if this stops working after a desktop reboot.
 #
 # Hotspot workaround (retired, kept for reference only):
-#   base_url: http://192.168.137.1:11434/v1
+#   base_url: http://<desktop-ip>:11434/v1
 #   Was the diagnostic path that found the real bugs above — not
 #   needed now that the real firewall/Portmaster issues are fixed.

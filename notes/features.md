@@ -4,10 +4,163 @@
 backlog of things decided to build, verify, or figure out — not done
 yet, tracked here so they don't get lost between sessions.**
 
+## North star
+
+**One central vault for all of a person's work and data, where any AI
+system or AI application can be connected to it, while each one stays
+isolated from the rest of the machine and from the parts of the vault
+it has not been given.** The simplest possible way to set that up and
+to connect tools to it (Hermes, Claude Code, Codex, AnythingLLM, and
+whatever comes next). Every item in this file is judged against it:
+does it make "a vault, and my tools connected to it, each seeing only
+what I allow" simpler, or is it machinery the user should never have
+to see?
+
+**The phased build plan for all of this lives in `roadmap.md`**: what
+gets built in which order, what each step touches, how it is tested,
+and what "done" means. This file stays the backlog and the record of
+decisions.
+
+This is for any kind of work, not only code: notes, research,
+documents, finances, writing, planning, projects. Code projects are one
+kind of content in the vault, not the reason for it. Wording in the
+docs and the UI should say "work" and "data", not "repo" and "code",
+except where a feature really is about code.
+
+What that means in practice:
+- **The vault is the product.** The container stack (Hermes, Ollama,
+  the agent tier) is an optional layer on top of it, not a
+  prerequisite for having a working vault.
+- **Isolation is the other half of the product.** Connecting a tool
+  must never mean giving it the machine. A tool sees the vault spaces
+  it was granted and nothing else: not the rest of the disk, not the
+  other spaces, not the user's secrets.
+- **Connecting a tool is one step per tool**, not a configuration
+  exercise: the user names the tool and picks what it may see, the
+  setup does the rest.
+- **Prefer standard interfaces over per-tool glue**: the filesystem
+  and the agent_inbox write rule first; MCP and OpenAI-compatible
+  endpoints where a tool supports them (check each tool before
+  assuming).
+- **Hide the plumbing.** Compose profiles, UID mapping, bind mounts
+  and the like are our problem. If an end user has to understand one
+  to get started, that is a bug in the setup, not a gap in the docs.
+
+### Access model (design, not built)
+
+The vault is divided into **spaces**: top-level folders such as
+`work`, `personal`, `finance`, `research`, `projects/<name>`. Three
+ideas, kept deliberately small so a non-technical user can hold them
+in their head:
+
+1. **Grants per tool and per space.** Each connected tool gets one of
+   three levels on each space: *none* (it cannot see it exists),
+   *read* (read-only), *read + inbox* (read-only, plus it may write
+   only to `agent_inbox/`, which the user reviews). Default for every
+   new tool and every new space is *none*. A direct "write anywhere"
+   level is not offered in the first version.
+2. **A sensitivity label per space: `local-only` or `cloud-ok`.**
+   The reason: a tool that runs fully on this machine (Ollama,
+   llama.cpp, LM Studio) and a tool that calls a cloud service
+   (Claude, Codex, ChatGPT-style apps) are different risks. Whatever a
+   cloud tool reads leaves the machine. So a `local-only` space can
+   be granted to local tools only, and the setup refuses (and says
+   why) to grant it to a cloud tool.
+3. **A log of what happened.** Writes are always attributable
+   (agent_inbox files carry the tool name, and the vault is a git
+   repository, so every change has a history). Reads are only
+   attributable where a gateway sits in the path (below); the
+   filesystem alone cannot tell us what a tool read.
+
+How it would be enforced, strongest first:
+- **Per-tool filesystem view.** Each tool runs in its own container
+  (or its own WSL user/namespace) and gets only the spaces granted to
+  it mounted in, read-only unless it holds the inbox level. A tool
+  cannot read what is not mounted. This is real isolation and needs no
+  cooperation from the tool. It is what the current stack already does
+  at the whole-vault level; the new work is making it per space.
+- **An optional gateway (for example an MCP server) in front of the
+  vault**, for tools that speak it. It enforces the same grants, can
+  refuse by label, and gives a real read log. Only an option: not
+  every tool supports MCP, and each tool must be checked before we
+  rely on it.
+- **Cloud tools stay in the agent tier**, never on the host with the
+  user's own files, so "isolated from the whole system" holds for them
+  too. A tool the user installs natively on Windows or macOS and
+  points at the vault folder directly is outside our control; the
+  docs and the UI say so instead of implying otherwise.
+
+Honest limits, to state in the UI and not hide:
+- Isolation from the machine and between spaces is enforceable.
+  Isolation of data from a cloud AI that has been granted it is not:
+  once it reads a file, that content is sent to the provider. The
+  `local-only` label exists so the user decides that per space, once,
+  instead of per prompt.
+- A tool holding *read* on a space can still repeat what it read into
+  anything it is allowed to write (its own replies, the inbox). The
+  inbox review step is the control there.
+- None of this replaces the host's own protection (disk encryption,
+  OS accounts). An external drive that is not encrypted is readable by
+  whoever holds it.
+
+- **Everything above is reachable from a web page**, starting with a
+  local browser UI as the front door. Design decisions, made now so the
+  UI does not grow into the wrong thing:
+  - *Zero dependencies to start.* A single launcher script
+    (`python3`, standard library only; Ubuntu and WSL already have it)
+    serves one static page and a small JSON API on `127.0.0.1` and
+    opens the browser. No pip install, no build chain, no Docker: the
+    UI must work before anything else exists. (This replaces the
+    earlier FastAPI idea for the first version; FastAPI can come
+    later if it earns its place.)
+  - *A thin shell over the CLI.* The page only calls `init.sh`,
+    `setup.sh` and `run.sh` through their JSON/`--yes` modes. No setup
+    logic lives in the UI, so the CLI keeps working on its own.
+  - *Wizard first, dashboard second.* Where should the vault live
+    (default, or an external drive with the filesystem checks we
+    already have) -> which spaces it has -> which tools to connect
+    (Claude Code, Codex, Hermes, local LLM apps, others) -> what each
+    tool may see (the grant table above) -> connect them -> a "test"
+    button per tool that does a real write and verifies it on disk,
+    and a real *denied* read of a space it was not granted, never
+    trusting the tool's own report. Then the dashboard: vault status,
+    recent agent_inbox writes, which tools are connected, what each
+    can see, and which spaces are labelled `local-only`.
+  - *Security is part of the design, not an add-on.* A local web
+    server that can run setup actions can be attacked by any web page
+    the user has open (cross-site requests to localhost, DNS
+    rebinding). So: bind loopback only; a random token per launch that
+    every action must carry; check the Host and Origin headers; no
+    permissive CORS; a fixed list of actions, never a command string;
+    nothing from `~/.secrets` is ever shown.
+  - *Windows.* The UI runs where Python and the stack run: inside WSL
+    or on Linux, and is opened from the Windows browser through
+    `localhost`. Getting a Windows machine to that point (WSL itself)
+    stays the separate `bootstrap.ps1` step.
+
+Open questions this raises (not decided yet):
+- A vault-only quick start that needs no Docker at all: create the
+  vault (on a drive or in the workspace), then connect tools to it.
+- A `connect <tool>` step per tool (Claude Code, Codex, Hermes, and
+  others) that writes that tool's own config so it sees only the
+  spaces granted to it and writes only to agent_inbox.
+- Whether per-space isolation needs one container per tool (simple,
+  heavier) or one shared container with per-space mounts chosen at
+  launch (lighter, less separation). Likely the first, to be checked
+  against what the current compose layout allows.
+- How a non-container local app (AnythingLLM desktop, LM Studio) is
+  connected without a mount we control: probably only through a
+  gateway or by pointing it at a granted folder, with the limits above
+  stated.
+- Where the roadmap below should be reordered to put these first.
+  The access model slots in after the vault-only quick start and
+  `connect <tool>`, and before the UI wizard, because the wizard's
+  main screen is the grant table.
+
 ## Open
 
-- **Hermes project mount (`--project=<name>`) — BUILT
-  extended to the dashboards the same day.** Lets Hermes chat AND
+- **Hermes project mount (`--project=<name>`) — BUILT,
+  including the dashboards.** Lets Hermes chat AND
   dashboard profiles actually see and edit a real project, not just
   the vault. `run.sh --project=<name> hermes_all` (or
   `hermes`/`hermes_claude`/`hermes_codex`) mounts
@@ -91,9 +244,8 @@ yet, tracked here so they don't get lost between sessions.**
   browser login, codex device-auth, `hermes setup` before
   `dashboard_auth`, the `settings.json` model override) is all
   manual runbook-following. This is the terminal-flavored,
-  nearer-term sibling of the few-clicks-setup idea parked under
-  Possible (which stays parked as the eventual dashboard-surfaced
-  version).
+  foundation of the one-click-setup and UI roadmap below (that
+  entry builds on this one).
 
   Design direction, decided in advance: a **state detector, not a
   questionnaire** — check reality (Docker backend native/missing?
@@ -121,41 +273,190 @@ yet, tracked here so they don't get lost between sessions.**
   so writing it earlier means guessing instead of encoding what
   was actually lived.
 
-- **GUI setup for the workspace — a Windows-side installer/wizard
-  that points at WSL2, alongside the CLI.** Recorded as a next
-  implementation item. The Hermes desktop app has a guided setup
-  and connects to the running stack through its Remote gateway
-  (`http://127.0.0.1:9119`); the goal is the same feel for this
-  project: run a setup app, point it at the WSL2 distro, answer a
-  few questions (workspace folder, which agents, Ollama target),
-  watch the steps go green.
+- **Roadmap: one-click setup + a monitor/config UI — build order.**
+  *Superseded as the build order by `roadmap.md`, which folds these
+  steps into its phases; the design detail below is kept as the
+  reference those phases point back to.*
+  The end goal: stand the whole stack up with as few clicks as the
+  platform allows, and have a small UI to watch the vault and the
+  stack and change its settings. This one entry replaces the earlier
+  separate on-ramp, few-clicks, GUI-setup and inspector entries; their
+  decisions are kept below.
 
-  Design direction, decided in advance:
-  - **The CLI stays and stays the engine.** The GUI never
-    reimplements setup logic; it drives `init.sh` (state detection,
-    `--dir`, `--check`) and `setup.sh` inside WSL, so there is one
-    source of truth and the CLI path keeps working on its own
-    (headless boxes, SSH, VPS).
-  - **Needs a machine-readable mode first.** `init.sh --check` is
-    human text today; the GUI wants a stable status output (JSON:
-    one entry per gap with name, state, and the proposed fix) and a
-    non-interactive way to answer its prompts (`--dir` exists
-    already). Add that to init.sh before any GUI work.
-  - **Honest limits carry over.** Steps init cannot automate
-    (Docker Desktop toggle, `wsl --terminate`, claude/codex
-    browser logins) stay guided: the GUI shows the instruction and
-    waits, it does not fake them.
-  - **First step is studying how the Hermes app does it**: how it
-    discovers and connects to WSL2, what it asks, how it reports
-    progress. Take the good parts; do not copy its structure
-    blindly.
+  **Honest limit, stated up front.** "One click" means one click to
+  start, then a resumable run that stops only at what cannot be
+  automated: the reboot after enabling WSL, the Claude Code and Codex
+  browser logins, and a new shell for the Docker group. The run
+  shows the exact instruction, waits, and carries on. It never fakes
+  those steps.
 
-  Natural homes, in order of effort: a static page served by the
-  planned workspace inspector (see Possible), or a small Windows
-  front end that shells `wsl.exe -d <distro> bash init.sh ...`.
-  Pairs with the Windows on-ramp (`bootstrap.ps1`) and the
-  few-clicks setup under Possible, which this entry would partly
-  deliver. Gate: the init.sh JSON status mode lands first.
+  **Principles, decided in advance:**
+  - **The CLI stays the engine.** Every front end (installer, UI)
+    drives `init.sh`, `setup.sh` and `run.sh`. None of them
+    reimplements setup logic, so the CLI keeps working on its own
+    (headless boxes, SSH, a VPS) and there is one source of truth.
+  - **NOT a native-Windows port.** Considered and rejected: every
+    image is a Linux container, which on Windows always runs inside
+    a Linux VM anyway, and porting the bash/bats/symlink/chmod-700/
+    UID-1000 semantics to PowerShell would double the embedded-file
+    codebase. WSL2 IS the Windows answer.
+  - **Study before copying.** The Hermes desktop app has a guided
+    setup and reaches the running stack through its Remote gateway
+    (`http://127.0.0.1:9119`). Look at how it finds WSL2, what it
+    asks, and how it reports progress; take the good parts, do not
+    copy its structure.
+
+  **Build order:**
+
+  1. **`init.sh --check --json` and `--yes`.** Gate for everything
+     below. `--check` is human text today. Add a stable JSON status
+     (one entry per gap: name, state, proposed fix) and a
+     non-interactive mode that takes the defaults (`--dir` already
+     exists for the folder). Both front ends read and drive this.
+  2. **Monitor UI, read-only first (FastAPI, local).** One small app
+     started by `run.sh ui`, a single pane of glass over the stack:
+     running containers and which compose profile they belong to,
+     Ollama status (`/api/tags` for pulled models, `/api/ps` for
+     what is loaded, local or the desktop LAN instance), who holds
+     port 9119, health and drift (shelling to `run.sh health` /
+     `drift`), update availability, and the vault (agent_inbox item
+     count, recent reports, last-modified).
+
+     *Honest overlap check:* the Hermes dashboard (9119) already
+     covers Hermes itself and `run.sh ps` covers quick status. The
+     app's value is the unified workspace-wide view; build it for
+     that.
+
+     *Security shape, same discipline as the VPS entry:* anything
+     that can reach the Docker socket is root-equivalent on the
+     host, so: loopback-only on its own port (e.g. 127.0.0.1:9120,
+     NOT 9119); read-only inspector first, runner actions added
+     second and deliberately; run it directly on the WSL host, never
+     as a container mounting `/var/run/docker.sock`; never show
+     anything from `~/.secrets`; and it never goes near a VPS without
+     real authentication. Frontend stays build-chain-free: one static
+     page polling JSON endpoints (or Jinja), no React tooling for a
+     status page.
+  3. **Pluggable LLM backends + a model list.** Today Ollama is the
+     only engine, but Hermes already talks to its model through one
+     OpenAI-style `base_url`, so other engines mostly need
+     management, not new plumbing:
+     - a named backend list and `run.sh backend <name>` that sets
+       the URL in both places `config.yaml` needs it
+       (`model.base_url` and `custom_providers[0].base_url`) and
+       checks `/v1/models`;
+     - candidates: `llama-server` (llama.cpp) as an optional compose
+       profile (loads GGUF directly, supports new architectures
+       early, full control of quantization and GPU/CPU split), and
+       LM Studio on the Windows side as an external endpoint
+       (default port 1234; reaching it from WSL depends on the
+       networking mode);
+     - a small model list mapping a friendly name to a source
+       (Ollama tag, Hugging Face repo, local file) with a
+       tool-calling flag. Tool calling, not chat, is the
+       compatibility test, because Hermes delegation needs it, and
+       many uncensored fine-tunes are weaker at it. Each backend
+       gets a smoke test that actually calls a tool.
+
+     Already works today: `run.sh pull hf.co/<user>/<repo>:<quant>`
+     pulls any GGUF repo through Ollama. Unrestricted models stay on
+     the local tier with the existing mount boundaries: only the
+     vault's `agent_inbox`, and no project mounts you could not
+     afford to have edited.
+     *Optional apps, later:* AnythingLLM or Open WebUI as optional
+     compose profiles (vault mounted read-only, loopback port). They
+     are front ends with document search, not engines, and they
+     overlap with the vector-database item under Possible, so
+     decide that one together with this.
+  4. **Windows `bootstrap.ps1` (the one click).** A thin PowerShell
+     script whose whole job is getting a bare Windows machine to
+     where the Linux story takes over: check/install WSL2
+     (`wsl --install -d Ubuntu`), enable systemd in the distro, get
+     the scripts in, run `init.sh --yes --dir ...` inside WSL, and
+     show its JSON progress. Optional conveniences: a Windows
+     Terminal profile that launches straight into `run.sh`, and a doc
+     note on Obsidian. Windows-native Obsidian can NOT reliably open a
+     vault inside WSL over `\\wsl$\` / `\\wsl.localhost\` (upstream
+     EISDIR file-watcher bug, ADR 0008), so the default stays Obsidian
+     inside WSL via WSLg. The exception: a vault on an NTFS drive via
+     `--data-dir D:\...` is a normal Windows folder, so Windows
+     Obsidian opens it directly (to verify alongside the other
+     real-drive checks in 4b).
+  4b. **Vault + models on an external drive — BUILT AND TESTED,
+     PARKED, not in this tree (the simple option).** The scripts in
+     this version do not contain it: it exists as a separate script
+     set (`init.sh`, `setup.sh`, `init.bats`, `setup.bats`,
+     plus the matching `setup.md`, `quick_reference.md` and
+     `.gitignore` changes). Parked by decision: it is not being
+     merged for now and nothing else waits on it. What it
+     does: `init.sh --data-dir <path>` (Linux path or the Windows
+     `D:\x` spelling) keeps `vault/` and `models/` on another drive;
+     the rest of the workspace, `~/.secrets` and Docker stay on the
+     machine. Works for Windows (via WSL) and Linux because the data is
+     plain Markdown and plain model files. Built in: a `.ai-env-data`
+     marker file; `run.sh` refuses to START containers while it is
+     missing (Docker would otherwise create an empty folder and the
+     agents would write to the wrong disk; stopping still works);
+     `run.sh data` (status, drive capability probe, re-point after a
+     remount); health_check and `init.sh --check` report a missing
+     drive; FAT32 refused (4 GB file limit). Format exFAT / NTFS / ext4.
+     Still to verify on a real drive: Ollama's behaviour on an exFAT or
+     NTFS mount (it may log chmod warnings), agent_inbox writes as
+     UID 1000 through a drvfs/exFAT mount, git inside the vault on
+     those filesystems, and model-load speed through `/mnt/<letter>` in
+     WSL. The full portable install below goes further.
+  5. **Portable install on an external SSD/USB — self-sufficient.**
+     Goal: the whole stack lives on a drive you can carry.
+
+     *Windows:* the drive holds the WSL2 distro itself
+     (`wsl --import` puts its virtual disk on the drive), and the
+     distro holds everything: native docker-ce (Docker Desktop would
+     not travel), images, models, workspace, vault, scripts. Three
+     scripts on the drive's root: `install.ps1` (first install:
+     rootfs, `wsl --import` onto the drive, `init.sh --yes` inside),
+     `attach.ps1` (registers the existing disk on whichever PC the
+     drive is plugged into with `wsl --import-in-place`, because
+     Windows remembers distros per machine, then starts it) and
+     `detach.ps1` (stop containers, `wsl --terminate`, `wsl
+     --shutdown`, then it is safe to eject). Constraints: the drive
+     must be NTFS (as far as known, WSL2's virtual disk cannot sit
+     on exFAT/FAT32; verify on the target), a USB 3 SSD of 256 GB or
+     more, size cap via `wsl --manage <distro> --resize`, and never
+     unplug while WSL runs (disk corruption).
+
+     *What cannot travel:* WSL2 itself and BIOS virtualization on each
+     host; the per-user `.wslconfig`; the GPU (GPU Ollama only where
+     the host has the NVIDIA driver, otherwise CPU). Credentials: the
+     Claude/Codex logins in `~/.secrets` inside the distro travel with
+     the drive, so encrypt it (BitLocker To Go or similar). The repo
+     never contains them.
+
+     *Linux:* two modes. (A) workspace and vault on the drive:
+     `init.sh --dir /path/on/drive/workspace` works today, with these
+     conditions: the drive must be ext4 (exFAT/NTFS mounts break
+     chmod 700, UID 1000 and symlinks); the mount point changes per
+     machine (`/media/<user>/<label>`), so the root must be derived
+     from the scripts' own location instead of the absolute path in
+     `workspace.env` (small change: `run.sh` exports `WORKSPACE_ROOT`
+     from its location; a shell variable overrides compose's
+     `--env-file`); and paths with spaces are refused, so the label
+     needs none. (B) fully offline on a new host: images saved to the
+     drive with `docker save` and reloaded with `docker load`.
+     Moving Docker's data-root onto the drive is a host-wide daemon
+     setting and is not portable; avoid.
+
+     "Self-sufficient" means: after the first install, the local tier
+     (Hermes + Ollama + models) needs no network; Claude Code and
+     Codex need the internet by nature. Optional: `wsl --export` as a
+     clone/backup of the whole distro. Depends on steps 1 and 4.
+  6. **UI configuration + setup wizard.** Forms for the Ollama
+     endpoint or backend, model and project mounts, plus update and
+     pull buttons. Writes go to a fixed list of files only, each with
+     a backup first and a `--verify` check afterwards; never
+     arbitrary paths. The first-run wizard (the claude / codex
+     logins, `hermes setup`, the dashboard password) lives here too,
+     or as a plain `run.sh first_run` if the UI is not built yet. A
+     small Windows wrapper around the same flow comes last.
 
 - **Decide the session-capture convention for the vault.**
   The mechanism already exists and needs no new infrastructure:
@@ -274,94 +575,22 @@ priority yet.
   local-model brain + subscription-authenticated CLI delegation +
   enforced container boundaries.
 
-- **Vault access from Windows-native Obsidian, without moving the
-  vault off WSL2's disk.** Candidate recorded. The premise "run
-  Docker straight from Windows so the vault lives on Windows" was
-  raised and doesn't actually hold — every image here is Linux
-  (`ubuntu:24.04`, `nousresearch/hermes-agent`), so Docker Desktop
-  always runs them inside a Linux VM regardless of which shell
-  issues the `docker` command; there's no version of this stack
-  without that layer. What's real and free to try right now: Windows
-  Obsidian can already open the vault directly at
-  `\\wsl.localhost\<distro>\home\<user>\workspace\vault\` — no
-  code, no config change, `VAULT_DIR` untouched. The one thing worth
-  actually testing before calling this done: cross-boundary file
-  watching — does Obsidian's live-reload reliably pick up a file an
-  agent just wrote from inside a container, or does it need a manual
-  refresh. Fallback if that's flaky: point `VAULT_DIR` at an NTFS
-  path instead (`/mnt/c/...`) so the bind mount is Windows-native on
-  the container side too — real option, just carries the known
-  WSL2 cross-filesystem I/O penalty, most relevant for heavy write
-  volume rather than a lightly-edited markdown vault. Try the
-  free option (Obsidian via `\\wsl.localhost\...`) first; only
-  reach for the `VAULT_DIR` move if that's proven unreliable.
-
-- **Windows on-ramp (`bootstrap.ps1`) — bare Windows → WSL2 → the
-  stack.** Recorded. NOT a native-Windows port of the
-  stack — that was considered and rejected: all images are Linux
-  containers, which on Windows always run inside a Linux VM anyway
-  (WSL2 or Hyper-V), and porting the bash/bats/symlink/chmod-700/
-  UID-1000 semantics to PowerShell would double the embedded-file
-  codebase against single-source-of-truth. WSL2 IS the Windows
-  answer; this entry is only the missing first rung of the ladder.
-
-  Shape: a thin PowerShell script whose whole job is getting a
-  bare Windows machine to where the Linux story takes over —
-  check/install WSL2 (`wsl --install -d Ubuntu`), enable systemd
-  in the distro, get the repo in, hand off to `init.sh` inside
-  WSL. Optional conveniences alongside: a Windows Terminal
-  profile/shortcut that launches straight into `run.sh`, and a
-  doc note that Obsidian-on-Windows can open the vault via
-  `\\wsl$\` paths as an alternative to WSLg (ADR 0008).
-
-  Gate: depends on `init.sh` existing first (see Open) — this is
-  literally init's phase zero, so it cannot precede it.
-
-- **Few-clicks setup — make the whole stack as user-friendly to
-  stand up as possible.** Recorded explicitly "not
-  now." If the FastAPI inspector (next entry) or any dashboard gets
-  built, the natural next layer is collapsing the remaining manual
-  bootstrap into a guided few-clicks flow: `run.sh` and
-  `tasks.json` already reduced "type long compose commands" to
-  "one word / one click," but first-run setup still means driving
-  the login steps by hand (`claude`, `codex login --device-auth`,
-  `hermes setup`, the dashboard password). A first-run wizard —
-  surfaced through that same dashboard, or even just a
-  `run.sh first_run` that walks the steps interactively — would
-  close the gap. Depends on the inspector existing first; no
-  decided priority on its own.
-
-- **Workspace inspector/runner web app (FastAPI) — a single local
-  pane of glass over the whole stack.** Candidate recorded
-. One small FastAPI app showing: running containers and
-  which compose profile they belong to (Docker SDK or `docker ps`
-  via subprocess), Ollama status — local or the desktop LAN
-  instance, same two endpoints either way (`/api/tags` for pulled
-  models, `/api/ps` for what's loaded in VRAM), who currently holds
-  port 9119, vault stats (agent_inbox item count, last-modified),
-  and drift/health at a glance by shelling to `run.sh drift` /
-  `health`. Possibly runner buttons later that just invoke `run.sh`
-  targets — run.sh stays the single source of truth for HOW things
-  start; the app is only a prettier finger on the same button.
-
-  **Honest overlap check before building:** the Hermes dashboard
-  (9119) already covers Hermes itself, and `run.sh ps` covers quick
-  status. The app's only real value is the unified workspace-wide
-  view plus click-to-run — build it for that or not at all.
-
-  **Security shape decided in advance, same discipline as the VPS
-  entry:** anything that can talk to the Docker socket is
-  root-equivalent on the host, so — loopback-only on its own port
-  (e.g. 127.0.0.1:9120, NOT 9119), **read-only inspector first**,
-  runner/stop actions added second and deliberately; run it directly
-  on the WSL host rather than as a container mounting
-  `/var/run/docker.sock` (a socket-mounting container is the same
-  risk class as the credential-mount concerns already recorded);
-  and it never goes anywhere near the VPS without real
-  authentication — if the VPS era arrives, this app is exactly the
-  kind of control surface the allowlist bullet up there worries
-  about. Frontend stays build-chain-free: one static page polling
-  JSON endpoints (or Jinja) — no React tooling for a status page.
+- **Vault access from Windows-native Obsidian — ANSWERED.** The
+  premise "run Docker straight from Windows so the vault lives on
+  Windows" doesn't hold: every image here is Linux (`ubuntu:24.04`,
+  `nousresearch/hermes-agent`), so Docker Desktop always runs them
+  inside a Linux VM whichever shell issues the `docker` command.
+  The "free option" this entry proposed, Windows Obsidian opening
+  `\\wsl.localhost\<distro>\...\vault\` directly, was tested and
+  fails: Obsidian's file watcher throws EISDIR on that UNC path, a
+  long-standing upstream bug (ADR 0008). So the default is Obsidian
+  inside WSL via WSLg. The fallback this entry named (vault on an
+  NTFS path under `/mnt/<letter>/`) is now built as `init.sh
+  --data-dir`: with the vault on `D:\...`, it is an ordinary Windows
+  folder that Windows Obsidian opens directly. Still to check on a
+  real drive (Roadmap step 4b): live reload of files an agent writes
+  from a container, and the cross-filesystem I/O cost, which matters
+  for heavy writes more than for a lightly edited Markdown vault.
 
 - **Hermes's own `delegation` tool (Task Delegation) — currently
   disabled, worth reconsidering for large multi-step tasks.**
@@ -970,7 +1199,7 @@ and put the subfolder in the relative filename — `reports/foo.md`.
 
 ---
 
-## 1. features.md — new entry
+## Later additions (Resolved and Open)
 
 ### Resolved: ddgs/uv build break in hermes_claude, hermes_codex, hermes_all Dockerfiles
 
@@ -996,6 +1225,40 @@ present somewhere in the file. The pre-existing ddgs tests only checked
 the ddgs line itself and would not have caught this regression.
 
 ---
+
+### Resolved: Ollama was published on every network interface
+
+`ollama.yaml` published `"11434:11434"`, so any machine on the same
+network could use the local models (Ollama has no login). Now
+`"${OLLAMA_BIND:-127.0.0.1}:11434:11434"`: this machine only, unless
+`OLLAMA_BIND` is set on purpose. `run.sh` refuses a value that is not
+an IPv4 address and warns on every launch while the port is open;
+`health_check` reports the configured binding and compares it with
+what a running container really publishes. Containers in the stack
+use the service name and are unaffected; an Ollama installed directly
+on another machine (not this container) is also unaffected. Roadmap
+step 1.3. Still to confirm on the real machine.
+
+### Resolved: existing installs never received changes to generated files
+
+`setup.sh --upgrade` (and `run.sh upgrade`), with `--dry-run`.
+Untouched files are replaced and the old one kept as `.bak`; edited
+files are left alone and get a `.new`; missing files are created;
+scaffolds are never touched. Roadmap step 1.1 has the details.
+
+### Resolved: disk-space check for `run.sh update`
+
+Before the two updates that rebuild images, `run.sh` prints the free
+space on Docker's disk and warns below 10 GB, pointing at
+`docker_clean`. A full disk makes a rebuild fail halfway with errors
+that never mention disk space. Roadmap step 1.4.
+
+### Resolved: licence mismatch, config example, `.gitignore`
+
+`README.md` said MIT while `LICENSE` is the GPL v3 text: the README
+now says GPL v3 for code and CC BY 4.0 for docs. The Hermes config
+example had a real dashboard password hash and a LAN address: both
+are placeholders now. `.gitignore` had mixed line endings: all LF.
 
 ### Open: Codex CLI delegation — model whitelist + code_mode_host failures (not fully root-caused)
 
@@ -1036,26 +1299,15 @@ through Hermes:
    instruction, without confirming which (if any) of the above was the
    real cause. Treat as unresolved/intermittent, not fixed.
 
----
-
-## 2. delegation_phrasing.md — addition
-
-> **Literal-instruction-echo risk:** asking a CLI to "write the text 'X'
-> to file Y" can result in the entire instruction sentence landing in
-> the file instead of just X. Phrasing that separates the destination
-> from the exact content avoids this — e.g. "create file Y containing
-> exactly this one line: X" rather than "write the text 'X' to file Y".
-
----
-
-## 3. hermes_operations.md (or wherever CLI troubleshooting lives) — addition
-
-> **Claude Code CLI: "Failed to authenticate: OAuth session expired and
-> could not be refreshed"** — check host vs. container clock skew
-> first: `date` on host vs. `docker exec <container> date`. WSL2
-> containers can drift after sleep/resume, and OAuth validation is
-> time-sensitive, so a valid session can read as expired. If clocks
-> match, it's a genuine expired session — re-login as the hermes user
-> so refreshed credentials land in the mounted secrets path:
-> `docker exec -it -u 1000 -e HOME=/opt/data/home <container> claude`
-> and follow the login prompt.
+   **Cause found (failure 2).** The diagnostic was run in the
+   `hermes_dashboard_with_all` container: `config.toml` has no
+   `[features]` section, and `/usr/local/bin` held only `codex`, no
+   `codex-code-mode-host`. So it is the second cause: the companion
+   program is a separate release asset and the Dockerfiles downloaded
+   only `codex`. Codex's own answer at the time was "I couldn't
+   create the file because the workspace tool is unavailable". Fix:
+   both Codex-capable Hermes Dockerfiles now install the companion
+   from the same pinned tag (bats + health checks added). The `agent`
+   image installs Codex through npm and was not checked. Upstream
+   also documents `-c features.code_mode_host=false` as a workaround
+   that needs no extra file. To confirm after the first rebuild.

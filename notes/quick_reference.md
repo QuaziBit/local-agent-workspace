@@ -105,8 +105,10 @@ run.sh update hermes       # pull the Hermes base image, rebuild images built on
 run.sh update codex        # CHECK ONLY: pinned vs latest, plus the bump steps
 run.sh update all          # ollama + claude + codex check (hermes is never included)
 ```
-Models, logins and the vault live outside the images, so none of this
-touches them. Running containers keep the old image until stopped and
+`update claude` and `update hermes` rebuild images: they print the free
+space on Docker's disk first and warn below 10 GB (free some with
+`run.sh docker_clean`). Models, logins and the vault live outside the
+images, so none of this touches them. Running containers keep the old image until stopped and
 relaunched (`run.sh down`, then your usual target). Run
 `smoke_test.sh` after `update hermes` — upstream `:latest` can break.
 Codex is pinned on purpose; bumping it is a deliberate edit, not an
@@ -156,12 +158,18 @@ docker compose --env-file ../workspace.env -f ollama.yaml -f hermes.yaml \
 ## Everyday utility
 
 ```bash
+run.sh auth                # are Claude Code and Codex signed in? (tests for real)
+run.sh login claude        # sign in to Claude Code: open the link, paste the code
+run.sh login codex         # sign in to Codex: open the link, enter the code
 run.sh ps                  # what's running right now
 run.sh drift                # confirm setup.sh's files match what's on disk
-bats setup.bats              # full regression suite (141 tests)
+bats setup.bats              # full regression suite (234 tests)
 run.sh test                  # same suite, via the runner
 run.sh check_all             # health + drift + test, one command
 run.sh bootstrap             # re-run setup.sh (idempotent)
+run.sh upgrade --dry-run     # show what a new setup.sh would change (changes nothing)
+run.sh upgrade               # apply it: untouched files replaced (.bak kept),
+                             #   files you edited left alone (.new written beside them)
 run.sh docker_status         # Docker backend: Desktop shim or native?
 ```
 
@@ -192,7 +200,13 @@ either way). Full detail: `scripts/migrate_docker_backend.sh`.
 ## Ports and conflicts
 
 - **9119** — any dashboard (only one at a time)
-- **11434** — local Ollama, if running
+- **11434** — local Ollama, if running. Published on `127.0.0.1`
+  only (this machine). To serve other machines on the LAN from this
+  container, add `OLLAMA_BIND="0.0.0.0"` to
+  `infrastructure/workspace.env`, then `run.sh ollama_down`,
+  `docker rm compose-ollama-1`, and start again; `run.sh` warns on
+  every launch while it is open. Containers in the stack use
+  `http://ollama:11434` and are not affected
 
 ## If something's stuck
 

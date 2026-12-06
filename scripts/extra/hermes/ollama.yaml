@@ -7,7 +7,15 @@ services:
       - OLLAMA_KEEP_ALIVE=-1        # avoid reload latency between agent turns
       - OLLAMA_CONTEXT_LENGTH=64000 # Hermes rejects models below 64K context
     ports:
-      - "11434:11434"
+      # Loopback by default: only this machine can reach Ollama. The
+      # containers in this stack reach it by service name
+      # (http://ollama:11434) on the compose network, which does not go
+      # through this published port at all. To serve other machines on
+      # the LAN on purpose, add OLLAMA_BIND="0.0.0.0" to workspace.env
+      # and recreate the container (run.sh ollama_down, then start any
+      # target): a published port is fixed when the container is
+      # created, a restart does not change it.
+      - "${OLLAMA_BIND:-127.0.0.1}:11434:11434"
     # GPU passthrough — verified working on WSL2 via Docker Desktop
     # (Windows NVIDIA driver is enough; no separate Container Toolkit
     # install was needed). Uncomment on a host with an NVIDIA GPU;

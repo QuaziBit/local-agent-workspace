@@ -1,0 +1,9 @@
+# Strings that look like IPv4 addresses and are allowed in the repo
+# because they are the same on every machine. One per line, reason
+# after a #. Read by check-addresses.sh. A real machine's address
+# never belongs here: use a placeholder such as <desktop-ip> instead.
+
+1.1.1.1          # public DNS resolver, written into resolv.conf by init.sh
+1.0.0.1          # public DNS resolver, second entry of the same fix
+10.255.255.254   # the DNS address WSL assigns in every distro (a symptom init.sh checks for)
+5.15.167.4       # a WSL2 kernel version string, not an address

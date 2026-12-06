@@ -404,7 +404,7 @@ must come from outside the workspace.
       `{"model": "haiku"}` itself (user's pick; even cheaper than the
       sonnet this plan suggested). No manual write needed
 - [x] `hermes setup` ran twice — first accidentally against the
-      DESKTOP endpoint (<IPv4> — new DHCP IP, was .125: the known
+      DESKTOP endpoint (<desktop-ip> — new DHCP IP, was .125: the known
       DHCP caveat manifesting live), which became a bonus proof: a
       virgin distro reaching the desktop GPU over the LAN re-proves
       the multi-machine path from zero. Then correctly against

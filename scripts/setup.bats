@@ -629,11 +629,11 @@ assert all(t['command'].startswith('infrastructure/scripts/run.sh') for t in d['
   [[ "$output" == *"compose/hermes_dashboard_with_claude.yaml"* ]]
 }
 
-@test "--verify covers all 33 embedded files after the Hermes project-mount fragments" {
+@test "--verify covers all 34 embedded files after the Hermes project-mount fragments" {
   run_setup
   run bash "$SETUP_SCRIPT" --verify
   [ "$status" -eq 0 ]
-  [[ "$output" == *"33 embedded files checked, 0 drifted or missing"* ]]
+  [[ "$output" == *"34 embedded files checked, 0 drifted or missing"* ]]
 }
 
 
@@ -1813,4 +1813,762 @@ STUB
   [[ "$block" != *"docker rm"* && "$block" != *"docker rmi"* && "$block" != *"image rm"* \
      && "$block" != *"prune"* && "$block" != *"docker volume"* ]]
   refute_grep -qE "(^|[ ;&])rm +-" <<<"$block"   # a bare rm -rf (docker run --rm is fine)
+}
+
+# ── Ollama network binding (loopback by default) ─────────────────
+# Ollama has no login of its own, so the published port decides who
+# can use the models. Default: this machine only. Opening it to the
+# LAN is a deliberate OLLAMA_BIND setting, announced on every launch.
+# Containers in the stack reach Ollama by service name on the compose
+# network and are unaffected either way. Behaviour tests reuse the
+# stubbed docker from update_ws; nothing here touches real Docker.
+
+@test "ollama.yaml publishes on loopback by default, overridable only through OLLAMA_BIND" {
+  run_setup
+  local f="$HOME/workspace/infrastructure/compose/ollama.yaml"
+  grep -qF -- '- "${OLLAMA_BIND:-127.0.0.1}:11434:11434"' "$f"
+  # the old all-interfaces form must not come back
+  refute_grep -qE '^[[:space:]]*-[[:space:]]*"?11434:11434' "$f"
+}
+
+@test "no compose file publishes a port on every interface" {
+  run_setup
+  local f line n=0
+  for f in "$HOME/workspace/infrastructure/compose/"*.yaml; do
+    while IFS= read -r line; do
+      n=$((n+1))
+      case "$line" in
+        '"127.0.0.1:'*|'"${OLLAMA_BIND:-127.0.0.1}:'*) ;;
+        *) echo "published beyond loopback in $(basename "$f"): $line"; return 1 ;;
+      esac
+    done < <(awk '/^[[:space:]]*ports:/ {p=1; next}
+                  p && /^[[:space:]]*#/ {next}
+                  p && /^[[:space:]]*-/ {sub(/^[[:space:]]*-[[:space:]]*/, ""); print; next}
+                  {p=0}' "$f")
+  done
+  [ "$n" -ge 5 ]   # ollama + the four dashboards: the scan really saw them
+}
+
+@test "run.sh starts Ollama silently when the binding is the loopback default" {
+  update_ws
+  run bash "$UPD_RUN" models
+  [ "$status" -eq 0 ]
+  grep -q 'ollama.yaml up -d ollama' "$STUB_LOG"
+  [[ "$output" != *"WARNING"* ]]
+}
+
+@test "OLLAMA_BIND=0.0.0.0 in workspace.env still starts Ollama, with a loud warning" {
+  update_ws
+  echo 'OLLAMA_BIND="0.0.0.0"' >> "$HOME/workspace/infrastructure/workspace.env"
+  run bash "$UPD_RUN" models
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING: Ollama is published on 0.0.0.0:11434"* ]]
+  [[ "$output" == *"ollama_down"* ]]          # says how to go back
+  grep -q 'ollama.yaml up -d ollama' "$STUB_LOG"
+}
+
+@test "the binding warning fires for other targets that start Ollama too, once per invocation" {
+  update_ws
+  run env OLLAMA_BIND=0.0.0.0 bash "$UPD_RUN" update ollama
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING: Ollama is published on 0.0.0.0:11434"* ]]
+  # once per invocation, however many compose calls the target makes
+  [ "$(grep -c 'WARNING: Ollama is published' <<<"$output")" -eq 1 ]
+}
+
+@test "the shell environment wins over workspace.env for OLLAMA_BIND, as it does in compose" {
+  update_ws
+  echo 'OLLAMA_BIND="0.0.0.0"' >> "$HOME/workspace/infrastructure/workspace.env"
+  run env OLLAMA_BIND=127.0.0.1 bash "$UPD_RUN" models
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"WARNING"* ]]
+}
+
+@test "an OLLAMA_BIND that is not an IPv4 address is refused before anything starts" {
+  update_ws
+  local bad
+  for bad in localhost '*' '0.0.0.0:11434' 'all' '::'; do
+    : > "$STUB_LOG"
+    run env OLLAMA_BIND="$bad" bash "$UPD_RUN" models
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is not an IPv4 address"* ]]
+    [[ "$output" == *"Nothing was started"* ]]
+    refute_grep -q ' up ' "$STUB_LOG"
+  done
+}
+
+@test "the binding check lives in compose(), the one place every launch goes through" {
+  run_setup
+  local f="$HOME/workspace/infrastructure/scripts/run.sh" block
+  block="$(sed -n '/^compose() {/,/^}/p' "$f")"
+  [[ "$block" == *"ollama_bind_check"* ]]
+  # and nothing starts ollama behind its back with a bare docker compose call
+  [ "$(grep -c 'docker compose ' <<<"$(grep -v '^[[:space:]]*#' "$f" | grep -v 'echo')")" -eq 1 ]
+}
+
+@test "health_check reports the configured Ollama binding, and warns when it is opened" {
+  run_setup
+  local h="$HOME/workspace/infrastructure/scripts/health_check.sh"
+  run bash "$h"
+  [[ "$output" == *"OK    compose/ollama.yaml publishes on loopback unless OLLAMA_BIND is set"* ]]
+  [[ "$output" == *"INFO  configured binding: 127.0.0.1 (this machine only)"* ]]
+  echo 'OLLAMA_BIND="0.0.0.0"' >> "$HOME/workspace/infrastructure/workspace.env"
+  run bash "$h"
+  [[ "$output" == *"WARN  configured binding: 0.0.0.0 (OLLAMA_BIND)"* ]]
+}
+
+@test "health_check fails an install whose ollama.yaml still has the all-interfaces port" {
+  run_setup
+  local f="$HOME/workspace/infrastructure/compose/ollama.yaml"
+  sed -i 's|- "${OLLAMA_BIND:-127.0.0.1}:11434:11434"|- "11434:11434"|' "$f"
+  grep -qF -- '- "11434:11434"' "$f"
+  run bash "$HOME/workspace/infrastructure/scripts/health_check.sh"
+  [[ "$output" == *"FAIL  compose/ollama.yaml publishes on loopback unless OLLAMA_BIND is set"* ]]
+}
+
+@test "health_check compares a running Ollama container's real binding with the configured one" {
+  update_ws
+  local h="$HOME/workspace/infrastructure/scripts/health_check.sh"
+  # a container created before the change: still on every interface
+  cat > "$HOME/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ps)   echo compose-ollama-1 ;;
+  port) printf '%s\n' "${STUB_PORT:-0.0.0.0}:11434" '[::]:11434' ;;
+esac
+exit 0
+STUB
+  chmod +x "$HOME/bin/docker"
+  run bash "$h"
+  [[ "$output" == *"FAIL  running Ollama container publishes on the configured address (live: 0.0.0.0;"* ]]
+  [[ "$output" == *"ollama_down"* ]]
+  # recreated: now matches
+  export STUB_PORT=127.0.0.1
+  run bash "$h"
+  [[ "$output" == *"OK    running Ollama container publishes on the configured address (live: 127.0.0.1;"* ]]
+}
+
+# ── --upgrade: existing installs receive changed generated files ──
+# create_file_if_missing never updates a file that exists, so before
+# this mode a fix only reached an install after deleting the live file
+# by hand. --upgrade replaces what was never edited (keeping a .bak),
+# and leaves anything edited alone (writing a .new beside it). The
+# rule that matters most: a hand-edited file is never overwritten.
+
+UPG_INFRA() { echo "$HOME/workspace/infrastructure"; }
+tree_hash() {  # every file under the workspace and ~/.secrets, git internals excluded
+  ( cd "$HOME" && find workspace .secrets -type f -not -path '*/.git/*' -print0 2>/dev/null \
+      | sort -z | xargs -0 sha256sum | sha256sum )
+}
+# Put a generated file back to "what an older release wrote, never
+# edited": different content, with the manifest saying so.
+make_stale() {
+  local f="$1" rel="${1#"$HOME/workspace/"}" m; m="$(UPG_INFRA)/.generated-manifest"
+  echo "# line from an older release" >> "$f"
+  grep -vF "  $rel" "$m" > "$m.tmp" || true
+  echo "$(sha256sum "$f" | cut -d' ' -f1)  $rel" >> "$m.tmp"
+  mv "$m.tmp" "$m"
+}
+
+@test "bootstrap records every generated file in the manifest, and no scaffold" {
+  run_setup
+  local m; m="$(UPG_INFRA)/.generated-manifest"
+  [ -s "$m" ]
+  [ "$(wc -l < "$m")" -eq 29 ]
+  ( cd "$HOME/workspace" && sha256sum --quiet -c "$m" )     # every hash matches its file
+  refute_grep -qE '  (ai|infrastructure/ai)/(me|workspace_map)\.md$|  vault/(skill_map|current_context)\.md$' "$m"
+}
+
+@test "--upgrade refuses when there is no install, and creates nothing" {
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no install found"* ]]
+  [ ! -e "$HOME/workspace" ]
+  [ ! -e "$HOME/.secrets" ]
+}
+
+@test "--dry-run without --upgrade, two modes at once, and unknown flags are usage errors" {
+  local args
+  for args in "--dry-run" "--verify --dry-run" "--verify --upgrade" "--upgrade --nope" "--nope"; do
+    # shellcheck disable=SC2086
+    run bash "$SETUP_SCRIPT" $args
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"usage:"* ]]
+  done
+  [ ! -e "$HOME/workspace" ]
+}
+
+@test "--upgrade on an up-to-date install changes nothing" {
+  run_setup
+  local before; before="$(tree_hash)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 replaced, 0 created, 0 edited by you (left alone), 29 already current"* ]]
+  [ "$(tree_hash)" = "$before" ]
+  [ -z "$(find "$HOME/workspace" -name '*.bak' -o -name '*.new')" ]
+}
+
+@test "--upgrade replaces an untouched older file and keeps the old one as .bak" {
+  run_setup
+  local f; f="$(UPG_INFRA)/compose/ollama.yaml"
+  make_stale "$f"
+  local old; old="$(sha256sum "$f" | cut -d' ' -f1)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"replaced:"*"ollama.yaml (old one kept as ollama.yaml.bak)"* ]]
+  [[ "$output" == *"1 replaced, 0 created, 0 edited by you"* ]]
+  [ "$(sha256sum "$f.bak" | cut -d' ' -f1)" = "$old" ]
+  refute_grep -q "older release" "$f"
+  run bash "$SETUP_SCRIPT" --verify          # live tree is embedded content again
+  [ "$status" -eq 0 ]
+  ( cd "$HOME/workspace" && sha256sum --quiet -c "$(UPG_INFRA)/.generated-manifest" )
+}
+
+@test "--upgrade never overwrites a hand-edited file: it writes .new beside it" {
+  run_setup
+  local f; f="$(UPG_INFRA)/compose/dev.yaml"
+  echo "# hand-edited by a human" >> "$f"
+  local mine; mine="$(sha256sum "$f" | cut -d' ' -f1)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"EDITED:"*"dev.yaml (left alone; new version written to dev.yaml.new)"* ]]
+  [[ "$output" == *"0 replaced, 0 created, 1 edited by you"* ]]
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$mine" ]         # byte for byte untouched
+  [ ! -e "$f.bak" ]
+  refute_grep -q "hand-edited" "$f.new"                     # .new is the embedded version
+  # running it again is stable: still untouched, still reported
+  run bash "$SETUP_SCRIPT" --upgrade
+  [[ "$output" == *"1 edited by you"* ]]
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$mine" ]
+}
+
+@test "taking the .new by hand settles an edited file on the next --upgrade" {
+  run_setup
+  local f; f="$(UPG_INFRA)/compose/dev.yaml"
+  echo "# hand-edited by a human" >> "$f"
+  bash "$SETUP_SCRIPT" --upgrade >/dev/null
+  mv "$f.new" "$f"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [[ "$output" == *"0 edited by you (left alone), 29 already current"* ]]
+}
+
+@test "--upgrade creates a generated file that is missing" {
+  run_setup
+  rm "$(UPG_INFRA)/compose/docs.yaml" "$(UPG_INFRA)/scripts/health_check.sh"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"0 replaced, 2 created"* ]]
+  [ -f "$(UPG_INFRA)/compose/docs.yaml" ]
+  [ -x "$(UPG_INFRA)/scripts/health_check.sh" ]             # exec bit restored too
+}
+
+@test "--upgrade keeps a replaced script executable" {
+  run_setup
+  make_stale "$(UPG_INFRA)/scripts/run.sh"
+  bash "$SETUP_SCRIPT" --upgrade >/dev/null
+  [ -x "$(UPG_INFRA)/scripts/run.sh" ]
+  bash -n "$(UPG_INFRA)/scripts/run.sh"
+}
+
+@test "--upgrade --dry-run prints the plan and changes nothing at all" {
+  run_setup
+  make_stale "$(UPG_INFRA)/compose/ollama.yaml"                 # would be replaced
+  echo "# hand-edited" >> "$(UPG_INFRA)/compose/dev.yaml"       # would get a .new
+  rm "$(UPG_INFRA)/compose/docs.yaml"                           # would be created
+  local before; before="$(tree_hash)"
+  local head_before; head_before="$(git -C "$(UPG_INFRA)" rev-parse HEAD)"
+  run bash "$SETUP_SCRIPT" --upgrade --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"would replace:"*"ollama.yaml"* ]]
+  [[ "$output" == *"would create:"*"docs.yaml"* ]]
+  [[ "$output" == *"EDITED:"*"dev.yaml (would be left alone"* ]]
+  [[ "$output" == *"dry run, nothing was changed): 1 to replace, 1 to create, 1 edited by you"* ]]
+  [ "$(tree_hash)" = "$before" ]
+  [ "$(git -C "$(UPG_INFRA)" rev-parse HEAD)" = "$head_before" ]
+  # flag order does not matter
+  run bash "$SETUP_SCRIPT" --dry-run --upgrade
+  [ "$status" -eq 0 ]
+  [ "$(tree_hash)" = "$before" ]
+}
+
+@test "--upgrade never replaces or shadows a scaffold the user filled in" {
+  run_setup
+  echo "my own notes" >> "$HOME/workspace/ai/me.md"
+  echo "my context" >> "$HOME/workspace/vault/current_context.md"
+  local before; before="$(tree_hash)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"yours:"*"me.md (scaffold, never replaced)"* ]]
+  [ "$(tree_hash)" = "$before" ]
+  [ ! -e "$HOME/workspace/ai/me.md.new" ]
+}
+
+@test "an install from the release before the manifest gets the Ollama loopback fix" {
+  run_setup
+  local f; f="$(UPG_INFRA)/compose/ollama.yaml"
+  rm "$(UPG_INFRA)/.generated-manifest"                         # that release wrote none
+  # rebuild that release's ollama.yaml exactly: no comment block, port on every interface
+  sed -i -e '/# Loopback by default: only this machine/,/# created, a restart does not change it\./d' \
+         -e 's|- "${OLLAMA_BIND:-127.0.0.1}:11434:11434"|- "11434:11434"|' "$f"
+  grep -qF -- '- "11434:11434"' "$f"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"replaced:"*"ollama.yaml"* ]]
+  grep -qF -- '- "${OLLAMA_BIND:-127.0.0.1}:11434:11434"' "$f"
+  grep -qF -- '- "11434:11434"' "$f.bak"
+  [[ "$output" == *"Compose files changed"* ]]                  # and says containers need a restart
+}
+
+@test "with no manifest, a file that matches no release is treated as edited" {
+  run_setup
+  local f; f="$(UPG_INFRA)/compose/ollama.yaml"
+  rm "$(UPG_INFRA)/.generated-manifest"
+  echo "# nobody's release ever wrote this" >> "$f"
+  local mine; mine="$(sha256sum "$f" | cut -d' ' -f1)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [[ "$output" == *"EDITED:"*"ollama.yaml"* ]]
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$mine" ]
+  [ -f "$f.new" ]
+  # the untouched rest got recorded, so the manifest is back
+  [ "$(wc -l < "$(UPG_INFRA)/.generated-manifest")" -eq 28 ]
+}
+
+@test "a plain re-run of setup.sh never records an edited file as untouched" {
+  run_setup
+  local f m; f="$(UPG_INFRA)/compose/dev.yaml"; m="$(UPG_INFRA)/.generated-manifest"
+  echo "# hand-edited" >> "$f"
+  run_setup
+  refute_grep -qF "$(sha256sum "$f" | cut -d' ' -f1)" "$m"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [[ "$output" == *"EDITED:"*"dev.yaml"* ]]
+}
+
+@test "--upgrade touches generated files only: no docker, no secrets, no vault content" {
+  run_setup
+  mkdir -p "$HOME/bin"
+  printf '#!/usr/bin/env bash\necho "docker $*" >> "%s/docker.log"\nexit 0\n' "$HOME" > "$HOME/bin/docker"
+  chmod +x "$HOME/bin/docker"
+  echo "a note" > "$HOME/workspace/vault/research/note.md"
+  local sec; sec="$(cd "$HOME" && find .secrets -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+  local vhead; vhead="$(git -C "$HOME/workspace/vault" rev-parse HEAD)"
+  make_stale "$(UPG_INFRA)/compose/ollama.yaml"
+  PATH="$HOME/bin:$PATH" run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/docker.log" ]
+  [ "$(cd "$HOME" && find .secrets -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)" = "$sec" ]
+  [ "$(git -C "$HOME/workspace/vault" rev-parse HEAD)" = "$vhead" ]     # the user's note was not committed for them
+  [ "$(cat "$HOME/workspace/vault/research/note.md")" = "a note" ]
+}
+
+@test "--upgrade commits once in the infrastructure repo and keeps .bak/.new out of git" {
+  run_setup
+  make_stale "$(UPG_INFRA)/compose/ollama.yaml"
+  echo "# hand-edited" >> "$(UPG_INFRA)/compose/dev.yaml"
+  git -C "$(UPG_INFRA)" add -A . && git -C "$(UPG_INFRA)" commit -q -m "state before upgrade"
+  local n; n="$(git -C "$(UPG_INFRA)" rev-list --count HEAD)"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [[ "$output" == *"Committed in the infrastructure repo"* ]]
+  [ "$(git -C "$(UPG_INFRA)" rev-list --count HEAD)" -eq $((n+1)) ]
+  [ "$(git -C "$(UPG_INFRA)" log -1 --format=%s)" = "Infrastructure repo: upgrade" ]
+  [ -f "$(UPG_INFRA)/compose/ollama.yaml.bak" ] && [ -f "$(UPG_INFRA)/compose/dev.yaml.new" ]
+  [ -z "$(git -C "$(UPG_INFRA)" ls-files '*.bak' '*.new')" ]
+  [ -z "$(git -C "$(UPG_INFRA)" status --porcelain)" ]
+}
+
+@test "--upgrade works on a relocated workspace root" {
+  INIT_WORKSPACE_ROOT="$HOME/ai-lab" run bash "$SETUP_SCRIPT"
+  local f="$HOME/ai-lab/infrastructure/compose/dev.yaml"
+  echo "# hand-edited" >> "$f"
+  INIT_WORKSPACE_ROOT="$HOME/ai-lab" run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 edited by you (left alone), 28 already current"* ]]
+  [ ! -e "$HOME/workspace" ]
+  # manifest paths are relative to the root, so the folder can be renamed
+  refute_grep -q "$HOME" "$HOME/ai-lab/infrastructure/.generated-manifest"
+}
+
+@test "the known-pristine table is well-formed and lists nothing that is current" {
+  run_setup
+  local tbl; tbl="$(sed -n "/<< 'KNOWN_PRISTINE_EOF'\$/,/^KNOWN_PRISTINE_EOF\$/p" "$SETUP_SCRIPT" | sed '1d;$d')"
+  [ -n "$tbl" ]
+  refute_grep -qvE '^[0-9a-f]{64}  [A-Za-z0-9._/-]+$' <<<"$tbl"
+  # a current hash in the table would be dead weight and hide a stale table
+  refute_grep -qxFf "$(UPG_INFRA)/.generated-manifest" <<<"$tbl"
+}
+
+@test "run.sh upgrade hands over to bootstrap/setup.sh --upgrade, with --dry-run passed through" {
+  run_setup
+  local r; r="$(UPG_INFRA)/scripts/run.sh"
+  run bash "$r" upgrade
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"copy the new setup.sh there first"* ]]      # nothing staged yet
+  mkdir -p "$(UPG_INFRA)/bootstrap"
+  cp "$SETUP_SCRIPT" "$(UPG_INFRA)/bootstrap/setup.sh"
+  echo "# hand-edited" >> "$(UPG_INFRA)/compose/dev.yaml"
+  local before; before="$(tree_hash)"
+  run bash "$r" upgrade --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"dry run, nothing was changed"* ]]
+  [ "$(tree_hash)" = "$before" ]
+  run bash "$r" upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1 edited by you (left alone)"* ]]
+  run bash "$r" upgrade --force
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Usage: run.sh upgrade [--dry-run]"* ]]
+}
+
+@test "run.sh upgrade survives replacing run.sh itself (exec, not a child process)" {
+  run_setup
+  local r; r="$(UPG_INFRA)/scripts/run.sh"
+  mkdir -p "$(UPG_INFRA)/bootstrap"
+  cp "$SETUP_SCRIPT" "$(UPG_INFRA)/bootstrap/setup.sh"
+  grep -q 'exec bash "$INFRA/bootstrap/setup.sh" --upgrade' "$r"
+  make_stale "$r"
+  run bash "$r" upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"replaced:"*"run.sh (old one kept as run.sh.bak)"* ]]
+  bash -n "$r"
+  refute_grep -q "older release" "$r"
+}
+
+@test "upgrade is in run.sh --help, the menu, and tasks.json" {
+  run_setup
+  local r; r="$(UPG_INFRA)/scripts/run.sh"
+  run bash "$r" --help
+  [[ "$output" == *"upgrade [--dry-run]"* ]]
+  [[ "$output" == *"run.sh --project=hydrogen-sky dashboard_all"* ]]   # --help still not truncated
+  grep -q 'bootstrap/upgrade/test/check_all' "$r"
+  grep -q 'run.sh upgrade --dry-run' "$HOME/workspace/.vscode/tasks.json"
+  python3 -c 'import sys,re,json; json.loads(re.sub(r"^\s*//.*$", "", open(sys.argv[1]).read(), flags=re.M))' "$HOME/workspace/.vscode/tasks.json"
+}
+
+# ── update: free-space warning before image rebuilds ─────────────
+# A rebuild that runs out of disk fails with errors that never mention
+# disk space. Warn first, never block, never clean anything.
+
+disk_ws() {  # update_ws plus a docker root that exists and a df we control
+  update_ws
+  mkdir -p "$HOME/dockerroot"
+  cat > "$HOME/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_LOG"
+case "$1" in
+  info)  echo "$STUB_DIR/dockerroot" ;;
+  image) [ "${@: -1}" = "compose-sandbox" ] && echo sha256:img || exit 1 ;;
+  run)   echo "2.1.0 (Claude Code)" ;;
+esac
+exit 0
+STUB
+  cat > "$HOME/bin/df" <<'STUB'
+#!/usr/bin/env bash
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 1 %s 1%% /\n' "$((STUB_FREE_GB * 1048576))"
+STUB
+  chmod +x "$HOME/bin/docker" "$HOME/bin/df"
+}
+
+@test "update claude warns when Docker's disk is low, points at docker_clean, and still rebuilds" {
+  disk_ws
+  STUB_FREE_GB=4 run bash "$UPD_RUN" update claude
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING: only 4 GB free where Docker keeps its data"* ]]
+  [[ "$output" == *"run.sh docker_clean"* ]]
+  grep -q '^docker build --no-cache' "$STUB_LOG"                # warned, not blocked
+  refute_grep -qE 'prune|docker rmi|image rm' "$STUB_LOG"       # and cleaned nothing itself
+}
+
+@test "update claude says how much is free and does not warn when there is room" {
+  disk_ws
+  STUB_FREE_GB=80 run bash "$UPD_RUN" update claude
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"disk: 80 GB free for Docker"* ]]
+  [[ "$output" != *"WARNING: only"* ]]
+}
+
+@test "the free-space threshold is UPDATE_MIN_FREE_GB (default 10)" {
+  disk_ws
+  STUB_FREE_GB=10 run bash "$UPD_RUN" update claude
+  [[ "$output" != *"WARNING: only"* ]]
+  STUB_FREE_GB=9 run bash "$UPD_RUN" update claude
+  [[ "$output" == *"WARNING: only 9 GB free"* ]]
+  STUB_FREE_GB=30 UPDATE_MIN_FREE_GB=50 run bash "$UPD_RUN" update claude
+  [[ "$output" == *"WARNING: only 30 GB free"* ]]
+}
+
+@test "when Docker's data folder cannot be seen the check says so instead of guessing" {
+  update_ws                                                     # its docker stub prints nothing for `info`
+  export STUB_IMAGES="compose-sandbox"
+  run bash "$UPD_RUN" update claude
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"free disk space not checked"* ]]
+  [[ "$output" != *"WARNING: only"* ]]
+}
+
+@test "update ollama and update codex do not run the disk check (no rebuild involved)" {
+  disk_ws
+  STUB_FREE_GB=1 run bash "$UPD_RUN" update codex
+  [[ "$output" != *"free where Docker"* ]]
+}
+
+# ── run.sh login / run.sh auth: sign-in without the long docker lines ──
+# The logins live under ~/.secrets and every container mounts them, so
+# one sign-in in the sandbox image covers all. `auth` tests for real
+# (a one-word request), because a saved login can be refused by the
+# server while looking fine locally.
+
+auth_ws() {  # update_ws, with a docker stub whose claude/codex results we control
+  update_ws
+  cat > "$HOME/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_LOG"
+case " $* " in
+  " ps "*)                    printf '%s' "${STUB_PS:-}" ;;
+  *" exec "*"command -v claude"*) exit "${STUB_HAS_CLAUDE_RC:-0}" ;;
+  *" exec "*" claude -p "*)   exit "${STUB_EXEC_CLAUDE_RC:-0}" ;;
+  *" claude -p "*)            [ -n "${STUB_CLAUDE_OUT:-}" ] && printf '%s\n' "$STUB_CLAUDE_OUT"; exit "${STUB_CLAUDE_RC:-0}" ;;
+  *" codex login status"*)    [ -n "${STUB_CODEX_OUT:-}" ] && printf '%s\n' "$STUB_CODEX_OUT"; exit "${STUB_CODEX_RC:-0}" ;;
+esac
+exit 0
+STUB
+  chmod +x "$HOME/bin/docker"
+}
+
+@test "run.sh login needs claude or codex, and calls nothing otherwise" {
+  auth_ws
+  local a
+  for a in "" "hermes" "--force"; do
+    : > "$STUB_LOG"
+    # shellcheck disable=SC2086
+    LOGIN_ASSUME_TTY=1 run bash "$UPD_RUN" login $a
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Usage: run.sh login <claude|codex>"* ]]
+    [ ! -s "$STUB_LOG" ]
+  done
+}
+
+@test "run.sh login refuses without a terminal instead of failing inside docker" {
+  auth_ws
+  run bash "$UPD_RUN" login claude < /dev/null
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"needs a terminal"* ]]
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "run.sh login claude signs in through the sandbox image, then checks it for real" {
+  auth_ws
+  LOGIN_ASSUME_TTY=1 run bash "$UPD_RUN" login claude
+  [ "$status" -eq 0 ]
+  grep -q -- '-f sandbox.yaml run --rm sandbox claude auth login$' "$STUB_LOG"
+  grep -q -- 'sandbox timeout 90 claude -p' "$STUB_LOG"
+  [[ "$output" == *"OK    Claude Code: signed in"* ]]
+}
+
+@test "run.sh login codex uses the device-code flow, never the plain login" {
+  auth_ws
+  LOGIN_ASSUME_TTY=1 run bash "$UPD_RUN" login codex
+  [ "$status" -eq 0 ]
+  grep -q -- '-f sandbox.yaml run --rm sandbox codex login --device-auth$' "$STUB_LOG"
+  [[ "$output" == *"OK    Codex: a login is saved"* ]]
+  refute_grep -q 'claude' "$STUB_LOG"
+}
+
+@test "run.sh auth reports both tools signed in and exits 0" {
+  auth_ws
+  run bash "$UPD_RUN" auth
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"OK    Claude Code: signed in (answered a test request)"* ]]
+  [[ "$output" == *"OK    Codex: a login is saved (not tested with a real request)"* ]]
+}
+
+@test "run.sh auth shows Claude Code's own error and the one command that fixes it" {
+  auth_ws
+  STUB_CLAUDE_RC=1 STUB_CLAUDE_OUT="Failed to authenticate: this login reached its time limit and cannot be renewed." \
+    run bash "$UPD_RUN" auth
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  Claude Code: Failed to authenticate: this login reached its time limit"* ]]
+  [[ "$output" == *"fix: run.sh login claude"* ]]
+  [[ "$output" == *"OK    Codex"* ]]                 # one failing does not hide the other
+}
+
+@test "run.sh auth tells a hung request apart from a sign-in problem" {
+  auth_ws
+  STUB_CLAUDE_RC=124 run bash "$UPD_RUN" auth
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no answer in 90 seconds"* ]]
+  [[ "$output" != *"fix: run.sh login claude"* ]]
+}
+
+@test "run.sh auth reports a missing Codex login with its fix" {
+  auth_ws
+  STUB_CODEX_RC=1 STUB_CODEX_OUT="Not logged in" run bash "$UPD_RUN" auth
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  Codex: Not logged in"* ]]
+  [[ "$output" == *"fix: run.sh login codex"* ]]
+}
+
+@test "run.sh auth also tests Claude inside a running Hermes container, as the hermes user" {
+  auth_ws
+  export STUB_PS=$'compose-hermes_dashboard_with_all-1\ncompose-ollama-1\n'
+  run bash "$UPD_RUN" auth
+  [ "$status" -eq 0 ]
+  grep -q -- 'exec -u 1000 -e HOME=/opt/data/home compose-hermes_dashboard_with_all-1 timeout 90 claude -p' "$STUB_LOG"
+  [[ "$output" == *"OK    compose-hermes_dashboard_with_all-1: Claude Code works in this running container"* ]]
+  refute_grep -q 'exec.*compose-ollama-1' "$STUB_LOG"          # only Hermes containers
+}
+
+@test "a running container that still refuses the login gets the restart instruction" {
+  auth_ws
+  export STUB_PS=$'compose-hermes_dashboard_with_all-1\n'
+  STUB_EXEC_CLAUDE_RC=1 run bash "$UPD_RUN" auth
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"OK    Claude Code: signed in"* ]]                    # the saved login itself is fine
+  [[ "$output" == *"FAIL  compose-hermes_dashboard_with_all-1"* ]]
+  [[ "$output" == *"fix: run.sh down, then start it again"* ]]
+}
+
+@test "a running Hermes container without Claude Code is skipped, not failed" {
+  auth_ws
+  export STUB_PS=$'compose-hermes_dashboard-1\n'
+  STUB_HAS_CLAUDE_RC=1 run bash "$UPD_RUN" auth
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"compose-hermes_dashboard-1"* ]]
+}
+
+@test "login and auth are in run.sh --help and tasks.json" {
+  run_setup
+  run bash "$HOME/workspace/infrastructure/scripts/run.sh" --help
+  [[ "$output" == *"login <claude|codex>"* ]]
+  [[ "$output" == *"run.sh --project=hydrogen-sky dashboard_all"* ]]   # --help still not truncated
+  grep -q 'run.sh login claude' "$HOME/workspace/.vscode/tasks.json"
+  grep -q 'run.sh auth"' "$HOME/workspace/.vscode/tasks.json"
+}
+
+# ── One Hermes at a time: chat profiles vs a running dashboard ────
+# Hermes v0.23 routes every chat through a gateway recorded in the
+# shared hermes-home. With a dashboard running, a chat profile exits
+# with "Gateway connection failed; no local fallback". run.sh says
+# why before launching, instead of letting that error appear.
+
+@test "a chat profile is refused while a dashboard is running, with the reason and the fix" {
+  auth_ws
+  export STUB_PS=$'compose-ollama-1\ncompose-hermes_dashboard_with_all-1\n'
+  local t
+  for t in hermes hermes_claude hermes_codex hermes_all; do
+    : > "$STUB_LOG"
+    run bash "$UPD_RUN" "$t"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"A Hermes dashboard is already running: compose-hermes_dashboard_with_all-1"* ]]
+    [[ "$output" == *"Gateway connection failed; no local fallback"* ]]
+    [[ "$output" == *"run.sh down"* ]]
+    refute_grep -q ' run --rm' "$STUB_LOG"                     # nothing was launched
+    refute_grep -q ' up -d' "$STUB_LOG"                        # not even Ollama
+  done
+}
+
+@test "chat profiles start normally when no dashboard is running" {
+  auth_ws
+  export STUB_PS=$'compose-ollama-1\n'
+  run bash "$UPD_RUN" hermes_codex
+  [ "$status" -eq 0 ]
+  grep -q -- '-f hermes_codex.yaml run --rm' "$STUB_LOG"
+  [[ "$output" != *"dashboard is already running"* ]]
+}
+
+@test "another chat container or a stopped dashboard does not trigger the refusal" {
+  auth_ws
+  export STUB_PS=$'compose-hermes_codex-run-210e620fd3bf\ncompose-ollama-1\n'   # docker ps lists running only
+  run bash "$UPD_RUN" hermes_all
+  [ "$status" -eq 0 ]
+  grep -q -- '-f hermes_all.yaml run --rm' "$STUB_LOG"
+}
+
+@test "HERMES_ALLOW_PARALLEL=1 skips the one-Hermes check" {
+  auth_ws
+  export STUB_PS=$'compose-hermes_dashboard-1\n'
+  HERMES_ALLOW_PARALLEL=1 run bash "$UPD_RUN" hermes
+  [ "$status" -eq 0 ]
+  grep -q -- '-f hermes.yaml run --rm' "$STUB_LOG"
+}
+
+
+# ── Codex companion program + plain-language delegation rules ────
+# Codex's workspace tool is a separate program (codex-code-mode-host)
+# that must sit next to the codex binary; the images used to carry
+# only codex, and `codex exec` then answered "the workspace tool is
+# unavailable". And Hermes follows a .hermes.md in its working folder,
+# which is what makes "use codex to ..." work without the template.
+
+@test "both Codex-capable Hermes images install codex-code-mode-host from the same pinned tag" {
+  run_setup
+  local d f
+  for d in hermes_codex hermes_all; do
+    f="$HOME/workspace/infrastructure/docker/$d/Dockerfile"
+    grep -qF 'releases/download/${CODEX_VERSION}/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz' "$f"
+    grep -qF 'mv /tmp/codex-code-mode-host-x86_64-unknown-linux-musl /usr/local/bin/codex-code-mode-host' "$f"
+    grep -qF 'test -x /usr/local/bin/codex-code-mode-host' "$f"       # the build fails if it is not there
+    # one pin for both programs: a second, different version must never appear
+    [ "$(grep -c '^ARG CODEX_VERSION=' "$f")" -eq 1 ]
+    refute_grep -qE 'codex-code-mode-host.*releases/latest|releases/latest.*codex-code-mode-host' "$f"
+    # installed after codex itself, beside it
+    [ "$(grep -n 'mv /tmp/codex-x86_64-unknown-linux-musl /usr/local/bin/codex' "$f" | cut -d: -f1)" -lt \
+      "$(grep -n 'codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz' "$f" | head -n 1 | cut -d: -f1)" ]
+  done
+}
+
+@test "the Claude-only Hermes image does not pull the Codex companion" {
+  run_setup
+  refute_grep -q 'codex-code-mode-host' "$HOME/workspace/infrastructure/docker/hermes_claude/Dockerfile"
+}
+
+@test "health_check covers the Codex companion in both Dockerfiles and the rules file" {
+  run_setup
+  local h="$HOME/workspace/infrastructure/scripts/health_check.sh"
+  run bash "$h"
+  [[ "$output" == *"OK    docker/hermes_codex/Dockerfile installs codex-code-mode-host"* ]]
+  [[ "$output" == *"OK    docker/hermes_all/Dockerfile installs codex-code-mode-host"* ]]
+  [[ "$output" == *"OK    agent_inbox/.hermes.md present"* ]]
+  sed -i '/codex-code-mode-host/d' "$HOME/workspace/infrastructure/docker/hermes_all/Dockerfile"
+  rm "$HOME/workspace/vault/agent_inbox/.hermes.md"
+  run bash "$h"
+  [[ "$output" == *"FAIL  docker/hermes_all/Dockerfile installs codex-code-mode-host"* ]]
+  [[ "$output" == *"FAIL  agent_inbox/.hermes.md present"* ]]
+}
+
+@test "setup creates agent_inbox/.hermes.md with both delegation commands and the no-substitution rule" {
+  run_setup
+  local f="$HOME/workspace/vault/agent_inbox/.hermes.md"
+  [ -f "$f" ]
+  grep -qF 'claude -p --permission-mode acceptEdits "<the task>"' "$f"
+  grep -qF 'codex exec --skip-git-repo-check --sandbox workspace-write "<the task>"' "$f"
+  grep -q 'pty=true' "$f" && grep -q 'pty not set' "$f"
+  grep -q 'Do not' "$f" && grep -q 'write_file unless the user asks' "$f"
+  grep -q 'Never an absolute path' "$f"
+}
+
+@test ".hermes.md is the user's: a re-run and an upgrade both leave an edited one alone" {
+  run_setup
+  local f="$HOME/workspace/vault/agent_inbox/.hermes.md"
+  echo "- my own extra rule" >> "$f"
+  local mine; mine="$(sha256sum "$f" | cut -d' ' -f1)"
+  run_setup
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"yours:"*".hermes.md (scaffold, never replaced)"* ]]
+  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$mine" ]
+  [ ! -e "$f.new" ] && [ ! -e "$f.bak" ]
+  refute_grep -q 'hermes.md' "$HOME/workspace/infrastructure/.generated-manifest"
+}
+
+@test "an install from before the companion fix gets the new Dockerfiles and is told to rebuild" {
+  run_setup
+  local f="$HOME/workspace/infrastructure/docker/hermes_all/Dockerfile"
+  rm "$HOME/workspace/infrastructure/.generated-manifest"
+  # rebuild the previous release's Dockerfile exactly: no companion block
+  sed -i '/^# codex-code-mode-host: the companion program/,/&& test -x \/usr\/local\/bin\/codex-code-mode-host$/d' "$f"
+  refute_grep -q 'codex-code-mode-host' "$f"
+  run bash "$SETUP_SCRIPT" --upgrade
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"replaced:"*"hermes_all/Dockerfile"* ]]
+  [[ "$output" == *"Dockerfiles changed"* ]]
+  grep -q 'codex-code-mode-host' "$f"
 }

@@ -30,6 +30,34 @@ Two details that are easy to drop and both matter:
   ephemeral/scratch directory (a real project with its own `git init`
   doesn't need it — see `agent_tier_operations.md`).
 
+## Plain-language delegation (`.hermes.md`)
+
+The templates above are the fallback. The everyday way is to let
+Hermes carry the rules itself: it loads a `.hermes.md` from its
+working folder at session start, and every profile starts in
+`/vault/agent_inbox`. Setup creates
+`vault/agent_inbox/.hermes.md` with the two commands, the
+relative-path rule, a check of the file afterwards, and "do not write
+it yourself if the command fails". With it in place,
+
+```
+use codex to write a short joke and save it to a txt file
+```
+
+ran `codex exec ...` correctly (seen once, with the
+`gemma-4-abliterated:E4b-qat` model in `dashboard_all`).
+
+- The file is read when a session starts: after editing it, open a
+  new chat.
+- It is yours to tune; setup and upgrade never replace it.
+- It sits in the one folder agents can write to, so an agent could
+  change it. If delegation starts behaving differently, read it.
+- A small model can still drift into answering in chat. Then use the
+  exact template.
+- How to tell who wrote a file in the desktop app: a file card with a
+  green diff means Hermes's own `write_file` did. A delegated write
+  shows only the "Ran ..." line.
+
 ## Good vs. bad, side by side
 
 | Won't execute (gets discussed instead) | Executes |
@@ -400,3 +428,11 @@ change `HERMES_WRITE_SAFE_ROOT` or any write permission — it only
 changes where a relative write lands by default. Subfolder writes
 and `--project` sessions still need their own explicit `workdir=`
 override as documented elsewhere in this doc.
+
+### Literal-instruction echo
+
+Asking a CLI to "write the text 'X'
+to file Y" can result in the entire instruction sentence landing in
+the file instead of just X. Phrasing that separates the destination
+from the exact content avoids this — e.g. "create file Y containing
+exactly this one line: X" rather than "write the text 'X' to file Y".

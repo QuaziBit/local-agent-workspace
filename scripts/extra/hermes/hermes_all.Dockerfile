@@ -46,6 +46,20 @@ RUN curl -fsSL -o /tmp/codex.tar.gz \
     && rm /tmp/codex.tar.gz \
     && codex --version \
     && claude --version
+# codex-code-mode-host: the companion program Codex starts for its
+# workspace tool. It is a separate release asset on the same tag; the
+# codex tarball does not contain it. Without it next to the codex
+# binary, `codex exec` answers "the workspace tool is unavailable"
+# and writes nothing (seen through hermes_dashboard_with_all; the
+# folder held only `codex`, and no [features] setting was involved).
+# Always the same tag as codex itself.
+RUN curl -fsSL -o /tmp/codex-host.tar.gz \
+      https://github.com/openai/codex/releases/download/${CODEX_VERSION}/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz \
+    && tar -xzf /tmp/codex-host.tar.gz -C /tmp \
+    && mv /tmp/codex-code-mode-host-x86_64-unknown-linux-musl /usr/local/bin/codex-code-mode-host \
+    && chmod 755 /usr/local/bin/codex-code-mode-host \
+    && rm /tmp/codex-host.tar.gz \
+    && test -x /usr/local/bin/codex-code-mode-host
 # ddgs: baked in at build time instead of relying on Hermes's
 # documented lazy-install-on-first-use, so `web.backend: ddgs` works
 # the moment a fresh container starts. Uses uv, not pip — this image

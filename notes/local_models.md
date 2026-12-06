@@ -374,7 +374,7 @@ A long, initially confusing debugging thread: after switching
 the local `http://ollama:11434/v1`, every symptom pointed at the
 switch having silently failed — `ollama ps` stayed empty, GPU usage
 stayed at zero, and Hermes's own logs kept showing
-`🌐 Endpoint: http://<IPv4>:11434/v1` (the *old* desktop
+`🌐 Endpoint: http://<desktop-ip>:11434/v1` (the *old* desktop
 address) on every attempt, with calls ending in `⚡ Interrupted
 during API call` or timing out entirely.
 
@@ -873,11 +873,11 @@ debugging; the destination is clean.
 `model:` block and `custom_providers:`):
 
 ```yaml
-base_url: http://<IPv4>:11434/v1
+base_url: http://<desktop-ip>:11434/v1
 ```
 
 **IP stability — read before trusting this number long-term:**
-`<IPv4>` is DHCP-assigned on the desktop's regular Wi-Fi and can
+`<desktop-ip>` is DHCP-assigned on the desktop's regular Wi-Fi and can
 change on a reboot unless a DHCP reservation is set for it in the
 router/gateway admin (Xfinity app → Connected Devices → the desktop
 → reserve its address). Until a reservation is confirmed set,

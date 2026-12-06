@@ -30,11 +30,30 @@
 #   pull [model]                pull a model into the local Ollama
 #                               (default: gemma4:e2b if no name given)
 #   ollama_down                  stop the local Ollama container
-#   docker_clean                 free disk: prune stopped containers,
-#                               unused images, build cache, networks
-# (asked PER CATEGORY,
-#                               not one blanket y/N — no volumes exist
-#                               in this project so none are at risk)
+#   update <what>               update tooling, never your data. what =
+#                               ollama (pull image, recreate) | hermes
+#                               (pull base, rebuild its images) | claude
+#                               (no-cache rebuild of every image that
+#                               has Claude Code) | codex (CHECK ONLY —
+#                               pinned on purpose) | all (ollama +
+#                               claude + codex check; hermes is always
+#                               named on its own)
+#   docker_clean                 free disk: containers/images picked
+#                               PER ITEM from a numbered list (not a
+#                               blanket per-category y/N — that once
+#                               took ollama/ollama, a real re-pull,
+#                               along with cheap-to-rebuild project
+#                               images in one yes); build cache and
+#                               networks stay category-level; no
+#                               volumes exist in this project so none
+#                               are at risk either way
+#   login <claude|codex>        sign in to Claude Code or Codex: shows a
+#                               link, you sign in in the browser, done.
+#                               One login covers every container (they
+#                               all share the same saved login)
+#   auth                        are Claude Code and Codex signed in?
+#                               Tests each one for real and says what
+#                               to run if not
 #   dashboard_auth               generate/print a dashboard basic_auth
 #                               config block (terminal only — password
 #                               entry isn't masked in VS Code tasks)
@@ -52,6 +71,12 @@
 #                               nothing — see migrate_docker_backend.sh)
 #   bootstrap                   re-run bootstrap/setup.sh (idempotent —
 #                               "exists, skipping" on a healthy tree)
+#   upgrade [--dry-run]         bring generated files up to the
+#                               setup.sh in bootstrap/: untouched files
+#                               are replaced (old one kept as .bak),
+#                               files you edited are left alone and get
+#                               a .new beside them. --dry-run prints
+#                               the plan and changes nothing
 #   test                        run the bats regression suite
 #                               (bootstrap/setup.bats)
 #   check_all                   health + drift + test in sequence —
@@ -94,7 +119,7 @@ for a in "$@"; do
   case "$a" in
     -r|--remote-ollama) WITH_OLLAMA=0 ;;
     --project=*) export HERMES_PROJECT="${a#--project=}" ;;
-    -h|--help) sed -n '2,76p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,102p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) ARGS+=("$a") ;;
   esac
 done
@@ -110,9 +135,54 @@ if [ -n "$HERMES_PROJECT" ] && [ ! -d "$PROJECTS_DIR/$HERMES_PROJECT" ]; then
   exit 1
 fi
 
+ollama_bind() {
+  # The address Ollama's port 11434 is published on. Same precedence
+  # compose itself applies: the shell environment first, then
+  # workspace.env, then the loopback default written in ollama.yaml.
+  local v="${OLLAMA_BIND:-}"
+  if [ -z "$v" ] && [ -f "$INFRA/workspace.env" ]; then
+    v="$(sed -n 's/^[[:space:]]*OLLAMA_BIND=//p' "$INFRA/workspace.env" | tail -n 1 | tr -d '"'"'"'[:space:]')"
+  fi
+  echo "${v:-127.0.0.1}"
+}
+
+OLLAMA_BIND_CHECKED=0
+ollama_bind_check() {
+  # Called from compose() whenever a launch includes ollama.yaml.
+  # Refuses a value docker cannot publish on (it would otherwise fail
+  # with an unrelated-looking compose error), and says so out loud
+  # when the port is open beyond this machine. Once per invocation,
+  # on stderr so captured output stays clean.
+  [ "$OLLAMA_BIND_CHECKED" = "1" ] && return 0
+  OLLAMA_BIND_CHECKED=1
+  local b; b="$(ollama_bind)"
+  if ! [[ "$b" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    echo "OLLAMA_BIND=\"$b\" is not an IPv4 address." >&2
+    echo "Use 127.0.0.1 (this machine only, the default) or 0.0.0.0 (serve the LAN)," >&2
+    echo "in $INFRA/workspace.env or the shell environment. Nothing was started." >&2
+    exit 1
+  fi
+  case "$b" in
+    127.*) ;;
+    *)
+      echo "WARNING: Ollama is published on $b:11434 (OLLAMA_BIND), not only on this machine." >&2
+      echo "         Any machine that can reach that address can use the models, with no login." >&2
+      echo "         Remove OLLAMA_BIND from workspace.env to go back to 127.0.0.1, then" >&2
+      echo "         run.sh ollama_down and start again." >&2
+      ;;
+  esac
+}
+
 compose() {
   # Always run from compose/, always with the manifest — the two
   # things everyone forgets when typing by hand.
+  # Every launch that includes ollama.yaml passes the binding check
+  # first, whichever target it came from (chat profiles, dashboards,
+  # models, pull, update).
+  case " $* " in
+    *" ollama.yaml "*)
+      case " $* " in *" up "*|*" run "*) ollama_bind_check ;; esac ;;
+  esac
   ( cd "$COMPOSE_DIR" && docker compose --env-file "$ENV_FILE" "$@" )
 }
 
@@ -210,6 +280,29 @@ port_9119_owner() {
   docker ps --filter "publish=9119" --format '{{.Names}}' 2>/dev/null | head -1
 }
 
+guard_one_hermes() {
+  # Hermes (0.22 and later) runs every chat through a gateway process
+  # and records the running gateway in its home folder, which all
+  # profiles share (~/.secrets/hermes-home). A chat profile started
+  # while a dashboard is up finds that record, cannot reach the
+  # dashboard's gateway from its own container, and exits with
+  # "Gateway connection failed; no local fallback" — an error that
+  # says nothing about the cause. Seen on Hermes v0.23.4: fails with
+  # dashboard_all running, starts normally once it is stopped. Say so
+  # before launching. HERMES_ALLOW_PARALLEL=1 skips the check, for the
+  # day upstream changes this.
+  [ "${HERMES_ALLOW_PARALLEL:-0}" = "1" ] && return 0
+  local running
+  running="$(docker ps --format '{{.Names}}' 2>/dev/null | grep '^compose-hermes_dashboard' | head -n 1 || true)"
+  [ -n "$running" ] || return 0
+  echo "A Hermes dashboard is already running: $running"
+  echo "This Hermes version runs one Hermes at a time: a chat profile started now"
+  echo "fails with \"Gateway connection failed; no local fallback\"."
+  echo "Either use the dashboard, or stop it first:  run.sh down"
+  echo "(To try anyway: HERMES_ALLOW_PARALLEL=1 run.sh $1)"
+  exit 1
+}
+
 guard_9119() {
   # hermes_dashboard.yaml and hermes_dashboard-with-*.yaml all claim
   # 127.0.0.1:9119 — only one can run. Detect and offer the swap
@@ -223,6 +316,221 @@ guard_9119() {
       *) echo "Leaving $owner running. Aborted."; exit 1 ;;
     esac
   fi
+}
+
+# --- update: refresh the tools, never the data --------------------
+# Ollama models live under models/ and Claude/Codex logins under
+# ~/.secrets, both outside every image, so nothing here touches them.
+# Image tags follow compose's naming: <project>-<service>, and the
+# compose project here is the folder name "compose".
+
+_img_id() {
+  docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true
+}
+
+_rebuild_images() {
+  # $1 = build context, $2 = extra `docker build` flags, rest = image
+  # tags to refresh. Only tags that already exist on this machine are
+  # rebuilt — nothing the user never built gets built behind their back.
+  local ctx="$1" flags="$2" tag existing=() targs=()
+  shift 2
+  for tag in "$@"; do
+    [ -n "$(_img_id "$tag")" ] && existing+=("$tag")
+  done
+  [ "${#existing[@]}" -gt 0 ] || { echo "  nothing built from $(basename "$ctx") on this machine — skipped"; return 0; }
+  for tag in "${existing[@]}"; do targs+=(-t "$tag"); done
+  echo "  rebuilding: ${existing[*]}"
+  # shellcheck disable=SC2086
+  docker build $flags "${targs[@]}" "$ctx" || { echo "  FAILED: build of $(basename "$ctx")"; return 1; }
+}
+
+# ── Sign-in (run.sh login / run.sh auth) ─────────────────────────────
+# Claude Code and Codex keep their logins under ~/.secrets, which every
+# container mounts, so signing in once (in the sandbox image, which
+# needs nothing else to be running) covers all of them. These two
+# targets replace the long `docker exec -u 1000 -e HOME=...` lines.
+AUTH_FAILED=0
+_auth_claude() {
+  # A real one-word request is the only honest test: a saved login can
+  # look fine locally and still be refused by the server (expired and
+  # not renewable). timeout, because claude -p waits forever offline.
+  local out rc
+  out="$(compose -f sandbox.yaml run --rm -T sandbox timeout 90 claude -p "Reply with the single word OK" 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "  OK    Claude Code: signed in (answered a test request)"
+  elif [ "$rc" -eq 124 ]; then
+    AUTH_FAILED=1
+    echo "  FAIL  Claude Code: no answer in 90 seconds (network, not sign-in?)"
+  else
+    AUTH_FAILED=1
+    echo "  FAIL  Claude Code: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)"
+    echo "        fix: run.sh login claude"
+  fi
+}
+_auth_codex() {
+  local out rc
+  out="$(compose -f sandbox.yaml run --rm -T sandbox codex login status 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "  OK    Codex: a login is saved (not tested with a real request)"
+  else
+    AUTH_FAILED=1
+    echo "  FAIL  Codex: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)"
+    echo "        fix: run.sh login codex"
+  fi
+}
+_auth_running_hermes() {
+  # A Hermes container that was already running can still be refused
+  # after a fresh login (it holds its own view of the saved login).
+  # Test Claude inside each one, as the user Hermes itself runs as.
+  local c
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    docker exec "$c" sh -c 'command -v claude' >/dev/null 2>&1 || continue
+    if docker exec -u 1000 -e HOME=/opt/data/home "$c" timeout 90 claude -p "Reply with the single word OK" >/dev/null 2>&1; then
+      echo "  OK    $c: Claude Code works in this running container"
+    else
+      AUTH_FAILED=1
+      echo "  FAIL  $c: Claude Code is still refused in this running container"
+      echo "        fix: run.sh down, then start it again"
+    fi
+  done < <(docker ps --format '{{.Names}}' 2>/dev/null | grep '^compose-hermes' || true)
+}
+
+_disk_check() {
+  # A no-cache rebuild of the agent images needs several GB of free
+  # space where Docker keeps its data, and a build that runs out
+  # half-way fails with errors that do not mention disk space. Warn
+  # first; never block (the user may know better), never clean
+  # anything on its own.
+  local need="${UPDATE_MIN_FREE_GB:-10}" root avail
+  root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  if [ -z "$root" ] || [ ! -d "$root" ]; then
+    echo "  (free disk space not checked: Docker's data folder is not visible from here)"
+    return 0
+  fi
+  avail="$(df -Pk "$root" 2>/dev/null | awk 'NR==2 { print int($4 / 1048576) }')"
+  case "$avail" in ''|*[!0-9]*) echo "  (free disk space not checked: could not read it for $root)"; return 0 ;; esac
+  if [ "$avail" -lt "$need" ]; then
+    echo "  WARNING: only ${avail} GB free where Docker keeps its data ($root);"
+    echo "           a rebuild can need ${need} GB or more and may fail half-way."
+    echo "           Free space first with: run.sh docker_clean"
+  else
+    echo "  disk: ${avail} GB free for Docker ($root)"
+  fi
+}
+
+_warn_running_old() {
+  local running
+  running="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^compose-(hermes|dev|docs|review|sandbox)' || true)"
+  [ -z "$running" ] && return 0
+  echo
+  echo "Still running on the OLD image (stop and relaunch to pick up the new one):"
+  echo "$running" | sed 's/^/  /'
+  echo "  e.g. run.sh down, then your usual dashboard/hermes target"
+}
+
+update_ollama() {
+  local before after
+  echo "== Ollama =="
+  before="$(_img_id ollama/ollama)"
+  compose -f ollama.yaml pull ollama
+  after="$(_img_id ollama/ollama)"
+  if docker ps --format '{{.Names}}' | grep -qx compose-ollama-1; then
+    compose -f ollama.yaml up -d ollama >/dev/null
+    echo "  running: $(docker exec compose-ollama-1 ollama --version 2>&1 | tail -1)"
+    echo "  models kept: $(docker exec compose-ollama-1 ollama list 2>/dev/null | tail -n +2 | wc -l) pulled"
+  else
+    echo "  (container not running — the new image is used on its next start)"
+  fi
+  if [ "$before" = "$after" ]; then echo "  already current"; else echo "  updated"; fi
+}
+
+update_hermes() {
+  local before after
+  echo "== Hermes (base image + the images built on it) =="
+  before="$(_img_id nousresearch/hermes-agent)"
+  docker pull nousresearch/hermes-agent
+  after="$(_img_id nousresearch/hermes-agent)"
+  if [ "$before" = "$after" ]; then
+    echo "  base image already current — nothing to rebuild"
+    return 0
+  fi
+  echo "  base image updated — rebuilding the images built on it"
+  _disk_check
+  _rebuild_images "$INFRA/docker/hermes_claude" "" compose-hermes_claude compose-hermes_dashboard_with_claude || return 1
+  _rebuild_images "$INFRA/docker/hermes_codex"  "" compose-hermes_codex  compose-hermes_dashboard_with_codex  || return 1
+  _rebuild_images "$INFRA/docker/hermes_all"    "" compose-hermes_all    compose-hermes_dashboard_with_all    || return 1
+  echo "  upstream :latest can break the build or delegation — run"
+  echo "  scripts/smoke_test.sh against a relaunched container to confirm."
+}
+
+update_claude() {
+  local img v
+  echo "== Claude Code (no-cache rebuild — a cached build would keep the old version) =="
+  # No --pull on purpose: this refreshes Claude Code only, not the
+  # Hermes base image (that is `update hermes`).
+  _disk_check
+  _rebuild_images "$INFRA/docker/agent"         "--no-cache" compose-dev compose-docs compose-review compose-sandbox || return 1
+  _rebuild_images "$INFRA/docker/hermes_claude" "--no-cache" compose-hermes_claude compose-hermes_dashboard_with_claude || return 1
+  _rebuild_images "$INFRA/docker/hermes_all"    "--no-cache" compose-hermes_all compose-hermes_dashboard_with_all || return 1
+  for img in compose-sandbox compose-hermes_claude compose-hermes_all; do
+    if [ -n "$(_img_id "$img")" ]; then
+      v="$(docker run --rm --entrypoint claude "$img" --version 2>/dev/null | head -1 || true)"
+      echo "  claude in $img: ${v:-unknown}"
+      break
+    fi
+  done
+}
+
+update_codex() {
+  local pins latest
+  echo "== Codex (check only — pinned on purpose, never changed by this command) =="
+  pins="$(grep -rhoE 'CODEX_VERSION=rust-v[0-9][0-9.]*|@openai/codex@[0-9][0-9.]*' "$INFRA/docker" 2>/dev/null | sed -E 's/.*[v@]//' | sort -u | tr '\n' ' ' || true)"
+  latest="$(curl -fsS -m 10 https://api.github.com/repos/openai/codex/releases/latest 2>/dev/null \
+    | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[^"]*"([^"]*)".*/\1/; s/^rust-v//' || true)"
+  pins="${pins% }"
+  echo "  pinned in the images: ${pins:-not found}"
+  echo "  latest release:       ${latest:-could not reach GitHub}"
+  if [ -n "$latest" ] && [ "$pins" = "$latest" ]; then
+    echo "  up to date"
+    return 0
+  fi
+  echo
+  echo "  To bump deliberately (the pin exists because of the sandbox and"
+  echo "  code-mode-host problems — retest delegation after any change):"
+  echo "    1. edit the version in docker/agent/Dockerfile (@openai/codex@X)"
+  echo "       and docker/hermes_codex + docker/hermes_all (ARG CODEX_VERSION=rust-vX)"
+  echo "    2. rebuild:  docker compose -f hermes_codex.yaml build hermes_codex"
+  echo "       (and hermes_all.yaml / the agent images the same way)"
+  echo "    3. bump the 0.147.0 check in smoke_test.sh and the pin in setup.sh,"
+  echo "       then run smoke_test.sh against a relaunched container"
+}
+
+do_update() {
+  case "${1:-}" in
+    ollama) update_ollama ;;
+    hermes) update_hermes; _warn_running_old ;;
+    claude) update_claude; _warn_running_old ;;
+    codex)  update_codex ;;
+    all)
+      update_ollama; echo
+      update_claude; echo
+      update_codex
+      echo
+      echo "(hermes is not part of 'all' — it is the riskiest update, so name it:"
+      echo " run.sh update hermes)"
+      _warn_running_old
+      ;;
+    *)
+      echo "Usage: run.sh update <ollama|hermes|claude|codex|all>"
+      echo "  ollama  pull the image, recreate the container (models kept)"
+      echo "  hermes  pull the base image, rebuild the images built on it"
+      echo "  claude  no-cache rebuild of every image that has Claude Code"
+      echo "  codex   check only: pinned vs latest, plus the bump steps"
+      echo "  all     ollama + claude + codex check (not hermes)"
+      return 1
+      ;;
+  esac
 }
 
 run_target() {
@@ -248,11 +556,13 @@ run_target() {
       compose -f sandbox.yaml run --rm sandbox
       ;;
     hermes)
+      guard_one_hermes "$1"
       ensure_ollama
       # shellcheck disable=SC2046
       compose $(ollama_flag) -f hermes.yaml run --rm $(project_mount_args) hermes
       ;;
     hermes_claude)
+      guard_one_hermes "$1"
       ensure_ollama
       # shellcheck disable=SC2046
       compose $(ollama_flag) -f hermes_claude.yaml run --rm $(project_mount_args) hermes_claude
@@ -264,6 +574,7 @@ run_target() {
       # required; (2) wrap multi-command shell calls in
       # bash -c "cmd1 && cmd2" — Hermes's terminal tool errors
       # (exit 126) on a raw top-level && chain, unrelated to Codex.
+      guard_one_hermes "$1"
       ensure_ollama
       # shellcheck disable=SC2046
       compose $(ollama_flag) -f hermes_codex.yaml run --rm $(project_mount_args) hermes_codex
@@ -274,6 +585,7 @@ run_target() {
       # all returned clean with no login prompt and no cross-provider
       # interference — the one risk individual per-provider testing
       # couldn't have caught.
+      guard_one_hermes "$1"
       ensure_ollama
       # shellcheck disable=SC2046
       compose $(ollama_flag) -f hermes_all.yaml run --rm $(project_mount_args) hermes_all
@@ -334,53 +646,163 @@ run_target() {
       fi
       ;;
     docker_clean)
-      # Destructive — confirmation required PER CATEGORY (
-      # was one blanket y/N that took this project's own hermes/agent
-      # images along with everything else on a single 'y'). Nothing
-      # here touches volumes — this project uses only bind mounts,
+      # Destructive — confirmation required PER ITEM for containers
+      # and images (not just per-category): a category-wide "remove
+      # unused images? [y/N]" once took ollama/ollama — a 6GB image
+      # that re-pulls from the registry rather than rebuilding from
+      # cache — along with the project's own small, cheap images in
+      # the same yes, with no way to keep one and drop the rest.
+      # Build cache and networks stay category-level: build cache
+      # has no per-item concept (opaque layers, not named things a
+      # user would recognize), and networks already gets an
+      # automatic safety net below instead of manual selection.
+      # Nothing here touches volumes — this project uses only bind
+      # mounts,
       # confirmed zero Docker volumes throughout, so there's nothing
       # volume-related to offer either way. Rebuilding this project's
       # images afterward is a normal --no-cache rebuild, not a
       # disaster recovery — same as setting up on a fresh machine.
       # Matches the manual cleanup sequence already proven to work
-      # well (session): container/image/builder/network
-      # prune, run separately rather than one opaque `system prune -a`
-      # so each step's effect is visible AND individually skippable.
+      # well: container/image/builder/network prune, run separately
+      # rather than one opaque `system prune -a` so each step's
+      # effect is visible AND individually skippable.
       echo "Current Docker disk usage:"
       docker system df
       echo
-      echo "Asked per category instead of one blanket"
-      echo "y/N — a prior all-or-nothing prune took project images"
-      echo "along with everything else on a plain 'y'. Bind mounts"
-      echo "only in this project — no volumes exist, so nothing"
-      echo "volume-related is at risk either way; volumes aren't"
-      echo "offered below because there's never anything to prune."
-      echo
-      read -r -p "  Remove stopped containers? [y/N] " dc_containers
-      echo "  (includes THIS project's own hermes/agent images if not"
-      echo "   currently running — they rebuild on next launch, just slower)"
-      read -r -p "  Remove unused images? [y/N] " dc_images
-      echo "  (frees the most space; next build of anything starts from scratch)"
-      read -r -p "  Remove ALL build cache? [y/N] " dc_builder
-      read -r -p "  Remove unused networks? [y/N] " dc_networks
-      echo
       did_something=0
-      case "$dc_containers" in
-        y|Y) docker container prune -f; did_something=1 ;;
-        *) echo "  skipped: containers" ;;
-      esac
-      case "$dc_images" in
-        y|Y) docker image prune -a -f; did_something=1 ;;
-        *) echo "  skipped: images" ;;
-      esac
+
+      # Per-item selection (not per-category), for containers and
+      # images: a category-wide "remove unused images? [y/N]" once
+      # took ollama/ollama (a 6GB re-pull, not a cheap rebuild)
+      # along with the project's own small, cheap-to-rebuild images
+      # in the same yes — there was no way to keep one and drop the
+      # rest. Numbered list + pick which ones; blank/Enter skips the
+      # whole category, exactly like before.
+
+      echo "== Stopped containers =="
+      mapfile -t dc_c_list < <(docker ps -a --filter status=exited --filter status=created \
+        --format '{{.Names}}|{{.Image}}|{{.Size}}')
+      if [ "${#dc_c_list[@]}" -eq 0 ]; then
+        echo "  (none — nothing to remove)"
+      else
+        i=1
+        for entry in "${dc_c_list[@]}"; do
+          name="${entry%%|*}"; rest="${entry#*|}"; img="${rest%%|*}"; sz="${rest##*|}"
+          printf "  %2d) %-30s %-35s %s\n" "$i" "$name" "$img" "$sz"
+          i=$((i + 1))
+        done
+        read -r -p "Remove which? (numbers, 'all', or blank to skip): " dc_c_sel
+        dc_c_sel="${dc_c_sel//,/ }"
+        if [ "$dc_c_sel" = "all" ]; then
+          docker container prune -f; did_something=1
+        elif [ -n "$dc_c_sel" ]; then
+          for n in $dc_c_sel; do
+            idx=$((n - 1))
+            if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#dc_c_list[@]}" ]; then
+              name="${dc_c_list[$idx]%%|*}"
+              docker rm "$name" | sed 's/^/    removed: /'
+              did_something=1
+            else
+              echo "  skipped invalid selection: $n"
+            fi
+          done
+        else
+          echo "  skipped: containers"
+        fi
+      fi
+      echo
+
+      echo "== Unused images =="
+      echo "  (only images NOT backing any container, running or"
+      echo "   stopped — this project's own hermes/agent/sandbox builds"
+      echo "   included if none of their containers currently exist;"
+      echo "   they rebuild on next launch from cached layers, just"
+      echo "   slower. ollama/ollama does NOT rebuild from cache the"
+      echo "   same way — removing it means a real multi-GB re-pull.)"
+      mapfile -t dc_used_ids < <(docker ps -aq | xargs -r docker inspect --format '{{.Image}}' 2>/dev/null | sort -u)
+      mapfile -t dc_img_list < <(docker images --format '{{.ID}}|{{.Repository}}:{{.Tag}}|{{.Size}}')
+      dc_unused=()
+      for entry in "${dc_img_list[@]}"; do
+        id="${entry%%|*}"
+        used=0
+        for u in "${dc_used_ids[@]}"; do
+          [ "$id" = "$u" ] && used=1 && break
+        done
+        [ "$used" -eq 0 ] && dc_unused+=("$entry")
+      done
+      if [ "${#dc_unused[@]}" -eq 0 ]; then
+        echo "  (none — nothing to remove)"
+      else
+        i=1
+        for entry in "${dc_unused[@]}"; do
+          rest="${entry#*|}"; name="${rest%%|*}"; sz="${rest##*|}"
+          printf "  %2d) %-45s %s\n" "$i" "$name" "$sz"
+          i=$((i + 1))
+        done
+        read -r -p "Remove which? (numbers, 'all', or blank to skip): " dc_i_sel
+        dc_i_sel="${dc_i_sel//,/ }"
+        if [ "$dc_i_sel" = "all" ]; then
+          for entry in "${dc_unused[@]}"; do
+            rest="${entry#*|}"; name="${rest%%|*}"
+            docker rmi "$name" | sed 's/^/    removed: /'
+          done
+          did_something=1
+        elif [ -n "$dc_i_sel" ]; then
+          for n in $dc_i_sel; do
+            idx=$((n - 1))
+            if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#dc_unused[@]}" ]; then
+              rest="${dc_unused[$idx]#*|}"; name="${rest%%|*}"
+              docker rmi "$name" | sed 's/^/    removed: /'
+              did_something=1
+            else
+              echo "  skipped invalid selection: $n"
+            fi
+          done
+        else
+          echo "  skipped: images"
+        fi
+      fi
+      echo
+
+      echo "== Build cache =="
+      docker system df | grep -E "TYPE|Build Cache"
+      echo "  (frees the most space; next build of anything starts from"
+      echo "   scratch — no cached layers left to reuse)"
+      read -r -p "Remove ALL build cache? [y/N] " dc_builder
       case "$dc_builder" in
         y|Y) docker builder prune -a -f; did_something=1 ;;
         *) echo "  skipped: build cache" ;;
       esac
-      case "$dc_networks" in
-        y|Y) docker network prune -f; did_something=1 ;;
-        *) echo "  skipped: networks" ;;
-      esac
+      echo
+
+      echo "== Unused networks =="
+      # Footgun fix: network prune only spares networks with a
+      # RUNNING container attached — a stopped/orphaned compose-*
+      # container left pointing at a network still gets that network
+      # deleted out from under it, and the next `up` fails with
+      # "failed to set up container networking: network ... not
+      # found" (hit for real). Since every container here is
+      # disposable (all state lives in bind mounts), the safe fix is
+      # to clear stale compose-* containers FIRST, not to skip the
+      # network prune.
+      stale_compose=$(docker ps -aq --filter name=compose- --filter status=exited)
+      if [ -n "$stale_compose" ]; then
+        echo "  Found stopped compose-* container(s) that could be"
+        echo "  stranded by a network prune — removing them first"
+        echo "  (safe: no data lives in containers, only bind mounts):"
+        docker rm -f $stale_compose | sed 's/^/    removed: /'
+      fi
+      net_list=$(docker network ls --filter dangling=true --format '  {{.Name}} ({{.Driver}})')
+      if [ -z "$net_list" ]; then
+        echo "  (none — nothing to remove)"
+      else
+        echo "$net_list"
+        read -r -p "Remove these? [y/N] " dc_networks
+        case "$dc_networks" in
+          y|Y) docker network prune -f; did_something=1 ;;
+          *) echo "  skipped: networks" ;;
+        esac
+      fi
       echo
       if [ "$did_something" -eq 1 ]; then
         echo "Docker disk usage after cleanup:"
@@ -395,6 +817,39 @@ run_target() {
       else
         echo "Nothing selected — nothing removed."
       fi
+      ;;
+    login)
+      case "$PROJECT_ARG" in
+        claude|codex) ;;
+        *) echo "Usage: run.sh login <claude|codex>"; exit 1 ;;
+      esac
+      if [ ! -t 0 ] && [ "${LOGIN_ASSUME_TTY:-0}" != "1" ]; then
+        echo "run.sh login needs a terminal: it shows a link and waits while you sign in."
+        exit 1
+      fi
+      if [ "$PROJECT_ARG" = "claude" ]; then
+        echo "Signing in to Claude Code. Open the link it prints, sign in, paste the code back here."
+        compose -f sandbox.yaml run --rm sandbox claude auth login
+        echo
+        echo "Checking:"
+        _auth_claude
+        _auth_running_hermes
+      else
+        echo "Signing in to Codex. Open the link it prints and enter the code shown."
+        echo "(Needs \"device code authorization\" enabled in your ChatGPT security settings.)"
+        compose -f sandbox.yaml run --rm sandbox codex login --device-auth
+        echo
+        echo "Checking:"
+        _auth_codex
+      fi
+      [ "$AUTH_FAILED" = "0" ] || exit 1
+      ;;
+    auth)
+      echo "== Sign-in status =="
+      _auth_claude
+      _auth_codex
+      _auth_running_hermes
+      [ "$AUTH_FAILED" = "0" ] || exit 1
       ;;
     dashboard_auth)
       # Confirmed necessary any dashboard profile refuses
@@ -438,6 +893,9 @@ run_target() {
       compose -f ollama.yaml up -d ollama >/dev/null
       docker exec compose-ollama-1 ollama list
       ;;
+    update)
+      do_update "$PROJECT_ARG"
+      ;;
     pull)
       local model="${PROJECT_ARG:-gemma4:e2b}"
       compose -f ollama.yaml up -d ollama >/dev/null
@@ -471,6 +929,18 @@ run_target() {
       [ -f "$INFRA/bootstrap/setup.sh" ] \
         || { echo "setup.sh not found at $INFRA/bootstrap/."; exit 1; }
       bash "$INFRA/bootstrap/setup.sh"
+      ;;
+    upgrade)
+      [ -f "$INFRA/bootstrap/setup.sh" ] \
+        || { echo "setup.sh not found at $INFRA/bootstrap/ — copy the new setup.sh there first."; exit 1; }
+      case "$PROJECT_ARG" in
+        ""|--dry-run) ;;
+        *) echo "Usage: run.sh upgrade [--dry-run]"; exit 1 ;;
+      esac
+      # exec, not a child process: an upgrade may replace this very
+      # file, and bash reads a running script from disk as it goes.
+      # shellcheck disable=SC2086
+      exec bash "$INFRA/bootstrap/setup.sh" --upgrade $PROJECT_ARG
       ;;
     test)
       [ -f "$INFRA/bootstrap/setup.bats" ] \
@@ -519,9 +989,10 @@ select choice in \
   "models           — list pulled Ollama models" \
   "pull             — pull an Ollama model (default gemma4:e2b)" \
   "docker_clean     — free disk (prune containers/images/cache/networks)" \
+  "update           — update ollama / hermes / claude, or check codex" \
   "ps / health / drift" \
   "docker backend      — status / migrate / revert (Desktop <-> native)" \
-  "bootstrap / test / check_all — setup.sh, bats suite, or all checks" \
+  "bootstrap / upgrade / test / check_all — setup.sh, bats suite, or all checks" \
   "hermes/dashboard with a project mounted (--project=<name>)"; do
   case "$REPLY" in
     1) run_target hermes; break ;;
@@ -540,10 +1011,11 @@ select choice in \
     14) run_target models; break ;;
     15) read -r -p "model to pull (blank = gemma4:e2b): " m; PROJECT_ARG="$m" run_target pull; break ;;
     16) run_target docker_clean; break ;;
-    17) read -r -p "which (ps/health/drift): " t; run_target "$t"; break ;;
-    18) read -r -p "which (docker_status/docker_migrate/docker_revert): " t; run_target "$t"; break ;;
-    19) read -r -p "which (bootstrap/test/check_all): " t; run_target "$t"; break ;;
-    20)
+    17) read -r -p "what to update (ollama/hermes/claude/codex/all): " t; PROJECT_ARG="$t" run_target update; break ;;
+    18) read -r -p "which (ps/health/drift): " t; run_target "$t"; break ;;
+    19) read -r -p "which (docker_status/docker_migrate/docker_revert): " t; run_target "$t"; break ;;
+    20) read -r -p "which (bootstrap/upgrade/test/check_all): " t; run_target "$t"; break ;;
+    21)
       read -r -p "project name (blank = none): " p
       if [ -n "$p" ]; then
         if [ ! -d "$PROJECTS_DIR/$p" ]; then
@@ -558,6 +1030,6 @@ select choice in \
       run_target "$t"
       break
       ;;
-    *) echo "1-20 please" ;;
+    *) echo "1-21 please" ;;
   esac
 done

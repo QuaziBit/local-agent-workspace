@@ -379,7 +379,8 @@ services:
       - OLLAMA_KEEP_ALIVE=-1        # avoid reload latency between agent turns
       - OLLAMA_CONTEXT_LENGTH=64000 # Hermes rejects models below 64K context
     ports:
-      - "11434:11434"
+      # loopback unless OLLAMA_BIND is set (see quick_reference.md, Ports)
+      - "${OLLAMA_BIND:-127.0.0.1}:11434:11434"
     # GPU passthrough — verified working on WSL2 via Docker Desktop
     # (Windows NVIDIA driver is enough; no separate Container Toolkit
     # install was needed). Uncomment on a host with an NVIDIA GPU.

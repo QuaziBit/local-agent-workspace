@@ -134,6 +134,12 @@
       "problemMatcher": []
     },
     {
+      "label": "Update: ollama / hermes / claude / codex check",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh update ${input:updateTarget}",
+      "problemMatcher": []
+    },
+    {
       "label": "Workspace: health check",
       "type": "shell",
       "command": "infrastructure/scripts/run.sh health",
@@ -149,6 +155,36 @@
       "label": "Workspace: bootstrap (setup.sh — idempotent, safe to re-run)",
       "type": "shell",
       "command": "infrastructure/scripts/run.sh bootstrap",
+      "problemMatcher": []
+    },
+    {
+      "label": "Auth: are Claude Code and Codex signed in?",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh auth",
+      "problemMatcher": []
+    },
+    {
+      "label": "Auth: sign in to Claude Code",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh login claude",
+      "problemMatcher": []
+    },
+    {
+      "label": "Auth: sign in to Codex",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh login codex",
+      "problemMatcher": []
+    },
+    {
+      "label": "Workspace: upgrade — show the plan (changes nothing)",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh upgrade --dry-run",
+      "problemMatcher": []
+    },
+    {
+      "label": "Workspace: upgrade generated files (edited files are left alone)",
+      "type": "shell",
+      "command": "infrastructure/scripts/run.sh upgrade",
       "problemMatcher": []
     },
     {
@@ -199,6 +235,13 @@
       "type": "promptString",
       "description": "Model to pull (blank = gemma4:e2b)",
       "default": ""
+    },
+    {
+      "id": "updateTarget",
+      "type": "pickString",
+      "description": "What to update (hermes is never part of 'all')",
+      "options": ["ollama", "claude", "codex", "hermes", "all"],
+      "default": "ollama"
     },
     {
       "id": "ollamaEndpoint",
