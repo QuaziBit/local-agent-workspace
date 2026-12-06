@@ -1,12 +1,13 @@
-# Runs on every push and pull request. Everything here can also be run
-# locally: shellcheck scripts/*.sh, scripts/check-addresses.sh, and
-# bats on the three suites (run.sh check_all covers the setup suite on
-# an installed workspace).
+# Runs only when started by hand: on GitHub, Actions tab -> ci ->
+# "Run workflow". It does not run on a push or a pull request (to turn
+# that back on, add `push:` and `pull_request:` under `on:`).
+# Everything here can also be run locally: shellcheck scripts/*.sh,
+# scripts/check-addresses.sh, and bats on the suites (run.sh check_all
+# covers the setup suite on an installed workspace).
 name: ci
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
